@@ -1,4 +1,4 @@
-module github.com/STRRL/cloudflare-tunnel-ingress-controller
+module github.com/cfgwdev/cloudflared-gateway-api
 
 go 1.27
 

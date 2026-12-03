@@ -9,8 +9,8 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/exposure"
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/metrics"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/metrics"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"

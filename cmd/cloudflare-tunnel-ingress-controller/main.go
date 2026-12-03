@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	cloudflarecontroller "github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/cloudflare-controller"
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/controller"
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/coverage"
+	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/coverage"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"

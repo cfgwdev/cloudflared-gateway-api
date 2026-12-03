@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/exposure"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"k8s.io/utils/ptr"
 )

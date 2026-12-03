@@ -5,8 +5,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/controller"
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/test/fixtures"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
+	"github.com/cfgwdev/cloudflared-gateway-api/test/fixtures"
 	"github.com/go-logr/stdr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"

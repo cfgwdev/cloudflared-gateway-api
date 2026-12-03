@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/exposure"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/pkg/errors"
 	"k8s.io/utils/ptr"

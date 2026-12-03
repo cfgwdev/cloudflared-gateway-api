@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/exposure"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 )
@@ -67,9 +67,9 @@ func Test_syncDNSRecord(t *testing.T) {
 					Content:  WhateverTunnelDomain,
 				},
 				{
-					Hostname: "_ctic_managed.test.example.com",
+					Hostname: "_cfgw_managed.test.example.com",
 					Type:     "TXT",
-					Content:  `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+					Content:  `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 				},
 			},
 			wantUpdate: nil,
@@ -106,9 +106,9 @@ func Test_syncDNSRecord(t *testing.T) {
 					Content:  WhateverTunnelDomain,
 				},
 				{
-					Hostname: "_ctic_managed.test2.example.com",
+					Hostname: "_cfgw_managed.test2.example.com",
 					Type:     "TXT",
-					Content:  `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+					Content:  `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 				},
 			},
 			wantUpdate: nil,
@@ -134,9 +134,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -154,9 +154,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				{
 					OldRecord: cloudflare.DNSRecord{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 			},
@@ -187,9 +187,9 @@ func Test_syncDNSRecord(t *testing.T) {
 			},
 			wantCreate: []DNSOperationCreate{
 				{
-					Hostname: "_ctic_managed.test.example.com",
+					Hostname: "_cfgw_managed.test.example.com",
 					Type:     "TXT",
-					Content:  `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+					Content:  `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 				},
 			},
 			wantUpdate: []DNSOperationUpdate{
@@ -227,9 +227,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -247,9 +247,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				{
 					OldRecord: cloudflare.DNSRecord{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 			},
@@ -276,9 +276,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -297,12 +297,12 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				{
 					OldRecord: cloudflare.DNSRecord{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 					Type:    "TXT",
-					Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+					Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 				},
 			},
 			wantDelete: nil,
@@ -322,9 +322,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"different-tunnel"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"different-tunnel"}`,
 					},
 				},
 				tunnelId:   "current-tunnel-id",
@@ -380,9 +380,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -400,9 +400,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				{
 					OldRecord: cloudflare.DNSRecord{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 			},
@@ -430,9 +430,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -443,9 +443,9 @@ func Test_syncDNSRecord(t *testing.T) {
 			wantDelete: []DNSOperationDelete{
 				{
 					OldRecord: cloudflare.DNSRecord{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 			},
@@ -473,9 +473,9 @@ func Test_syncDNSRecord(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"another-tunnel"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"another-tunnel"}`,
 					},
 				},
 				tunnelId:   WhateverTunnelId,
@@ -612,9 +612,9 @@ func Test_migrateLegacyDNSRecords(t *testing.T) {
 				},
 				existedTXTRecords: []cloudflare.DNSRecord{
 					{
-						Name:    "_ctic_managed.test.example.com",
+						Name:    "_cfgw_managed.test.example.com",
 						Type:    "TXT",
-						Content: `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"tunnel-in-test"}`,
+						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
 					},
 				},
 				tunnelName: "tunnel-in-test",
@@ -646,14 +646,14 @@ func Test_renderTXTContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderTXTContent() unexpected error: %v", err)
 	}
-	expected := `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"my-tunnel"}`
+	expected := `{"controller":"cfgw.dev/controller","tunnel":"my-tunnel"}`
 	if result != expected {
 		t.Errorf("renderTXTContent() = %v, want %v", result, expected)
 	}
 }
 
 func Test_parseTXTContent(t *testing.T) {
-	content := `{"controller":"strrl.dev/cloudflare-tunnel-ingress-controller","tunnel":"my-tunnel"}`
+	content := `{"controller":"cfgw.dev/controller","tunnel":"my-tunnel"}`
 	result, err := parseTXTContent(content)
 	if err != nil {
 		t.Errorf("parseTXTContent() error = %v", err)
