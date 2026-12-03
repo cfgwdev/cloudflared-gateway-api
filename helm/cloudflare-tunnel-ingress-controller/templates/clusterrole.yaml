@@ -30,3 +30,26 @@ rules:
     verbs:
       - create
       - patch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - gatewayclassconfigs
+    verbs:
+      - get
+      - list
+      - watch

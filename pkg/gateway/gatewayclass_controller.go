@@ -4,6 +4,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -113,6 +114,14 @@ func (r *GatewayClassReconciler) resolveParametersRef(ctx context.Context, ref *
 			return false, fmt.Sprintf("referenced %s %q not found", parametersKind, ref.Name), nil
 		}
 		return false, "", err
+	}
+
+	// The referent exists but carries no usable zone. Rejecting it here keeps a
+	// value the later DNS work would paste into record names from ever reaching
+	// that code; the CRD's minimum length catches an absent value, so this also
+	// covers a value made only of whitespace.
+	if strings.TrimSpace(config.Spec.BaseDomain) == "" {
+		return false, fmt.Sprintf("referenced %s %q has an empty spec.baseDomain; set it to the DNS zone this controller manages", parametersKind, ref.Name), nil
 	}
 
 	return true, "", nil

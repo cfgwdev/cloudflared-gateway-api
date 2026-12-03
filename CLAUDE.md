@@ -1,3 +1,9 @@
+> **This branch removed the Ingress controller.** `cmd/cloudflare-tunnel-ingress-controller/`
+> is now `cmd/controller/`; `pkg/controller/ingress-controller.go`, `transform.go` and
+> `well_known_annotations.go` are gone, as are the `--ingress-class`, `--controller-class`
+> and `--cloudflare-tunnel-name` flags. Gateway API types are registered and only the
+> GatewayClass reconciler exists.
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.

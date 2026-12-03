@@ -48,6 +48,7 @@ spec:
                 description: |-
                   BaseDomain is the DNS zone this controller manages on behalf of the
                   Gateways that use the referring GatewayClass.
+                minLength: 1
                 type: string
             required:
             - baseDomain

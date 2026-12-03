@@ -13,11 +13,8 @@ import (
 	"github.com/go-logr/stdr"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,13 +47,13 @@ type rootCmdFlags struct {
 func newScheme() (*runtime.Scheme, error) {
 	s := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(s); err != nil {
-		return s, err
+		return nil, err
 	}
 	if err := gatewayv1.Install(s); err != nil {
-		return s, err
+		return nil, err
 	}
 	if err := cfgwv1.AddToScheme(s); err != nil {
-		return s, err
+		return nil, err
 	}
 	return s, nil
 }
@@ -119,15 +116,8 @@ func main() {
 
 			mgr, err := manager.New(cfg, manager.Options{
 				Scheme: scheme,
-				Cache: cache.Options{
-					ByObject: map[client.Object]cache.ByObject{
-						&corev1.Secret{}: {
-							Namespaces: map[string]cache.Config{
-								options.namespace: {},
-							},
-						},
-					},
-				},
+				// No cache scoping yet: nothing here reads Secrets. Plan 1 adds
+				// it back for the per-Gateway cloudflared token Secrets.
 				Metrics: metricsserver.Options{
 					BindAddress: options.metricsBindAddress,
 				},

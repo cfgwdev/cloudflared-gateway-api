@@ -147,6 +147,44 @@ func TestGatewayClassParametersResolution(t *testing.T) {
 	}
 }
 
+// TestGatewayClassBaseDomainValidated covers the two layers that keep an
+// unusable baseDomain away from the DNS names later plans build from it. The
+// CRD schema rejects a missing value outright, and the controller rejects a
+// present-but-blank referent: a referent that exists but is malformed is the
+// Gateway API's InvalidParameters case, and accepting the class would hand the
+// rest of the pipeline an empty DNS zone.
+func TestGatewayClassBaseDomainValidated(t *testing.T) {
+	// A baseDomain is required, so the API server must refuse an empty one.
+	err := k8sClient.Create(testCtx, &cfgwv1.GatewayClassConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "params-empty-domain"},
+		Spec:       cfgwv1.GatewayClassConfigSpec{BaseDomain: ""},
+	})
+	require.Error(t, err, "the CRD must reject an empty baseDomain")
+	assert.Contains(t, err.Error(), "baseDomain", "the rejection should name the offending field")
+
+	// Whitespace satisfies the schema's minimum length but is still no DNS
+	// zone, which makes it the referent the controller itself has to reject.
+	config := &cfgwv1.GatewayClassConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "params-blank-domain"},
+		Spec:       cfgwv1.GatewayClassConfigSpec{BaseDomain: "   "},
+	}
+	require.NoError(t, k8sClient.Create(testCtx, config), "create GatewayClassConfig %q", config.Name)
+	requireCleanup(t, config)
+
+	createGatewayClass(t, "test-blank-domain", gateway.ControllerName, &gatewayv1.ParametersReference{
+		Group: controllerGroup,
+		Kind:  "GatewayClassConfig",
+		Name:  config.Name,
+	})
+
+	reconcileGatewayClass(t, "test-blank-domain")
+
+	cond := acceptedCondition(t, getGatewayClass(t, "test-blank-domain"))
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, string(gatewayv1.GatewayClassReasonInvalidParameters), cond.Reason)
+	assert.Contains(t, cond.Message, "baseDomain", "an operator needs to know which field is unusable")
+}
+
 // TestGatewayClassObservedGenerationBump covers the conformance
 // GatewayClassObservedGenerationBump requirement: a spec change bumps the
 // generation and the next reconcile must observe the new one.
@@ -175,7 +213,9 @@ func TestGatewayClassObservedGenerationBump(t *testing.T) {
 // controller are never enqueued, and a class rejected for a missing referent
 // recovers once the referent is created.
 func TestGatewayClassThroughManager(t *testing.T) {
-	startTestManager(t)
+	startTestManager(t, func(mgr manager.Manager) error {
+		return (&gateway.GatewayClassReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	})
 
 	// Create the foreign class first: informer events are delivered in order, so
 	// once our class is accepted below, the foreign event has already been seen.
@@ -206,7 +246,12 @@ func TestGatewayClassThroughManager(t *testing.T) {
 	waitForAcceptedCondition(t, "test-manager-late-config", metav1.ConditionTrue, string(gatewayv1.GatewayClassReasonAccepted))
 }
 
-func startTestManager(t *testing.T) {
+// startTestManager runs one manager for the test and registers the reconcilers
+// supplied by the caller. Registration goes through the caller so later plans
+// can add their own controllers here: controller-runtime's registry rejects a
+// second controller with an existing name, and that failure reads as unrelated
+// to the test that caused it.
+func startTestManager(t *testing.T, setups ...func(manager.Manager) error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(testCtx)
 
@@ -216,7 +261,9 @@ func startTestManager(t *testing.T) {
 		HealthProbeBindAddress: "0",
 	})
 	require.NoError(t, err)
-	require.NoError(t, (&gateway.GatewayClassReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr))
+	for _, setup := range setups {
+		require.NoError(t, setup(mgr), "register reconciler on the test manager")
+	}
 
 	managerErr := make(chan error, 1)
 	go func() {
