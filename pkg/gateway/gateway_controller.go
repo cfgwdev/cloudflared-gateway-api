@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -92,27 +93,62 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.provision(ctx, gw); err != nil {
-		return ctrl.Result{}, err
-	}
+	address, provisionErr := r.provision(ctx, gw)
 
 	listeners := ValidateListeners(gw)
+	if provisionErr == nil {
+		MarkProgrammed(listeners)
+	}
 	StampListenerTransitionTimes(listeners, gw.Status.Listeners, metav1.Now())
 
 	statusChanged := meta.SetStatusCondition(&gw.Status.Conditions, GatewayAcceptedCondition(gw, listeners))
+
+	var programmed metav1.Condition
+	if provisionErr == nil {
+		programmed = GatewayProgrammedCondition(gw, gatewayv1.GatewayReasonProgrammed, "Gateway programmed at "+address)
+	} else {
+		reason := gatewayv1.GatewayReasonPending
+		if errors.Is(provisionErr, ErrNoBaseDomain) {
+			reason = gatewayv1.GatewayReasonAddressNotAssigned
+		}
+		programmed = GatewayProgrammedCondition(gw, reason, provisionErr.Error())
+	}
+	if meta.SetStatusCondition(&gw.Status.Conditions, programmed) {
+		statusChanged = true
+	}
+
+	if provisionErr == nil {
+		addresses := []gatewayv1.GatewayStatusAddress{{
+			Type:  ptr.To(gatewayv1.HostnameAddressType),
+			Value: address,
+		}}
+		if !equality.Semantic.DeepEqual(gw.Status.Addresses, addresses) {
+			gw.Status.Addresses = addresses
+			statusChanged = true
+		}
+	}
+
 	if !equality.Semantic.DeepEqual(gw.Status.Listeners, listeners) {
 		gw.Status.Listeners = listeners
 		statusChanged = true
 	}
-	if !statusChanged {
+
+	if statusChanged {
+		if err := r.Status().Update(ctx, gw); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.V(1).Info("gateway status updated", "namespace", gw.Namespace, "name", gw.Name)
+	}
+
+	if provisionErr == nil {
 		return ctrl.Result{}, nil
 	}
-	if err := r.Status().Update(ctx, gw); err != nil {
-		return ctrl.Result{}, err
+	if errors.Is(provisionErr, ErrNoBaseDomain) {
+		// A missing zone is a configuration gap the user can fix at any time, so
+		// the Gateway is retried on a timer instead of hot-looping on an error.
+		return ctrl.Result{RequeueAfter: baseDomainRetryInterval}, nil
 	}
-	logger.V(1).Info("gateway status updated", "namespace", gw.Namespace, "name", gw.Name)
-
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, provisionErr
 }
 
 // claimed reports whether the GatewayClass of gw names this implementation. A

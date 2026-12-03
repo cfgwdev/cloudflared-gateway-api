@@ -19,6 +19,7 @@ const (
 	LabelManagedBy        = "app.kubernetes.io/managed-by"
 	LabelGatewayName      = "cfgw.dev/gateway-name"
 	LabelGatewayNamespace = "cfgw.dev/gateway-namespace"
+	LabelRole             = "cfgw.dev/role"
 )
 
 // ManagedByValue is the label value identifying this controller. It cannot be

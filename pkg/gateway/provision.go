@@ -3,12 +3,20 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -16,24 +24,67 @@ import (
 // reconciles read it instead of listing tunnels by name on every pass.
 const TunnelIDAnnotation = "cfgw.dev/tunnel-id"
 
-// proxyPort is the port the per-Gateway proxy listens on.
-const proxyPort = 8080
+// baseDomainRetryInterval is how long a Gateway waits before the controller looks
+// again for the zone its address needs. It is a poll rather than a watch because
+// the missing piece is two hops away: a GatewayClassConfig referenced by the
+// Gateway's GatewayClass.
+const baseDomainRetryInterval = 30 * time.Second
+
+// ErrNoBaseDomain reports that the Gateway's class chain gives no usable address
+// zone. It is a status condition, not a retryable failure.
+var ErrNoBaseDomain = errors.New("no usable base domain")
 
 // ProxyServiceFQDN is the in-cluster target the tunnel sends every request to.
 func ProxyServiceFQDN(gw *gatewayv1.Gateway, clusterDomain string) string {
 	return fmt.Sprintf("http://%s.%s.svc.%s:%d", ProxyName(gw), gw.Namespace, clusterDomain, proxyPort)
 }
 
-// provision brings the per-Gateway data plane up: one tunnel, its connector and
-// the catch-all that points the tunnel at the proxy. Every step is idempotent, so
-// it runs on each reconcile.
-func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway) error {
+// resolveClassConfig follows Gateway -> GatewayClass -> parametersRef ->
+// GatewayClassConfig and returns the configuration the data plane is built from.
+func (r *GatewayReconciler) resolveClassConfig(ctx context.Context, gw *gatewayv1.Gateway) (*cfgwv1.GatewayClassConfig, error) {
+	gc := &gatewayv1.GatewayClass{}
+	if err := r.Get(ctx, client.ObjectKey{Name: string(gw.Spec.GatewayClassName)}, gc); err != nil {
+		return nil, errors.Wrapf(err, "get GatewayClass %q", gw.Spec.GatewayClassName)
+	}
+
+	ref := gc.Spec.ParametersRef
+	if ref == nil {
+		return nil, fmt.Errorf("%w: GatewayClass %q has no parametersRef, so the address zone is unknown", ErrNoBaseDomain, gc.Name)
+	}
+	if string(ref.Group) != cfgwv1.GroupVersion.Group || string(ref.Kind) != parametersKind {
+		return nil, fmt.Errorf("%w: GatewayClass %q parametersRef must be %s/%s, got %s/%s",
+			ErrNoBaseDomain, gc.Name, cfgwv1.GroupVersion.Group, parametersKind, ref.Group, ref.Kind)
+	}
+
+	config := &cfgwv1.GatewayClassConfig{}
+	if err := r.Get(ctx, client.ObjectKey{Name: ref.Name}, config); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: GatewayClassConfig %q not found", ErrNoBaseDomain, ref.Name)
+		}
+		return nil, errors.Wrapf(err, "get GatewayClassConfig %q", ref.Name)
+	}
+	if strings.TrimSpace(config.Spec.BaseDomain) == "" {
+		return nil, fmt.Errorf("%w: GatewayClassConfig %q has an empty spec.baseDomain", ErrNoBaseDomain, ref.Name)
+	}
+	return config, nil
+}
+
+// provision brings the per-Gateway data plane up and returns the address the
+// Gateway is reachable at. Every step is idempotent, so it runs on each
+// reconcile.
+func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway) (string, error) {
 	logger := ctrl.LoggerFrom(ctx)
+
+	config, err := r.resolveClassConfig(ctx, gw)
+	if err != nil {
+		return "", err
+	}
+	address := GatewayAddressHostname(gw, strings.TrimSpace(config.Spec.BaseDomain))
 
 	tunnel := TunnelRef{Name: TunnelName(gw)}
 	tunnelID, err := r.Provisioner.EnsureTunnel(ctx, tunnel.Name)
 	if err != nil {
-		return errors.Wrapf(err, "ensure tunnel %s", tunnel.Name)
+		return "", errors.Wrapf(err, "ensure tunnel %s", tunnel.Name)
 	}
 	tunnel.ID = tunnelID
 
@@ -43,25 +94,33 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 		}
 		gw.Annotations[TunnelIDAnnotation] = tunnelID
 		if err := r.Update(ctx, gw); err != nil {
-			return errors.Wrap(err, "record tunnel id on the gateway")
+			return "", errors.Wrap(err, "record tunnel id on the gateway")
 		}
 	}
 
 	token, err := r.Provisioner.TunnelToken(ctx, tunnel)
 	if err != nil {
-		return errors.Wrap(err, "fetch tunnel token")
+		return "", errors.Wrap(err, "fetch tunnel token")
 	}
 
 	if err := controller.CreateOrUpdateCloudflaredWithToken(ctx, r.Client, gw.Namespace, token, r.connectorConfig(gw)); err != nil {
-		return errors.Wrap(err, "reconcile cloudflared connector")
+		return "", errors.Wrap(err, "reconcile cloudflared connector")
+	}
+
+	if err := r.ensureProxy(ctx, gw, config); err != nil {
+		return "", err
 	}
 
 	if err := r.Provisioner.SetCatchAll(ctx, tunnel, ProxyServiceFQDN(gw, r.ClusterDomain)); err != nil {
-		return errors.Wrap(err, "set tunnel catch-all")
+		return "", errors.Wrap(err, "set tunnel catch-all")
 	}
 
-	logger.V(1).Info("gateway data plane provisioned", "namespace", gw.Namespace, "name", gw.Name, "tunnel-id", tunnelID)
-	return nil
+	if err := r.Provisioner.EnsureDNS(ctx, tunnel, []string{address}); err != nil {
+		return "", errors.Wrapf(err, "publish DNS record for %s", address)
+	}
+
+	logger.V(1).Info("gateway data plane provisioned", "namespace", gw.Namespace, "name", gw.Name, "tunnel-id", tunnelID, "address", address)
+	return address, nil
 }
 
 // teardown removes the remote state of gw. DNS goes first: a tunnel deletion
@@ -82,8 +141,8 @@ func (r *GatewayReconciler) teardown(ctx context.Context, gw *gatewayv1.Gateway)
 	return nil
 }
 
-// GatewayHostnames are the DNS names this Gateway owns. The address hostname is
-// added by the provisioning of the address itself.
+// GatewayHostnames are the DNS names this Gateway owns, which is exactly what was
+// published in its status.
 func GatewayHostnames(gw *gatewayv1.Gateway) []string {
 	var hostnames []string
 	for i := range gw.Status.Addresses {
@@ -94,11 +153,30 @@ func GatewayHostnames(gw *gatewayv1.Gateway) []string {
 	return hostnames
 }
 
+func (r *GatewayReconciler) ensureProxy(ctx context.Context, gw *gatewayv1.Gateway, config *cfgwv1.GatewayClassConfig) error {
+	image := r.DefaultProxyImage
+	if config.Spec.ProxyImage != "" {
+		image = config.Spec.ProxyImage
+	}
+	replicas := r.DefaultProxyReplicas
+	if config.Spec.ProxyReplicas != nil {
+		replicas = *config.Spec.ProxyReplicas
+	}
+
+	if err := r.ensureDeployment(ctx, ProxyDeployment(gw, image, replicas)); err != nil {
+		return errors.Wrap(err, "reconcile proxy deployment")
+	}
+	if err := r.ensureService(ctx, ProxyService(gw)); err != nil {
+		return errors.Wrap(err, "reconcile proxy service")
+	}
+	return nil
+}
+
 func (r *GatewayReconciler) connectorConfig(gw *gatewayv1.Gateway) controller.CloudflaredConfig {
 	return controller.CloudflaredConfig{
 		Name:            ConnectorName(gw),
 		TokenSecretName: TokenSecretName(gw),
-		Selector:        GatewayLabels(gw),
+		Selector:        ConnectorLabels(gw),
 		Image:           r.CloudflaredImage,
 		ImagePullPolicy: r.CloudflaredImagePullPolicy,
 		Replicas:        r.CloudflaredReplicas,
@@ -120,4 +198,46 @@ func gatewayOwnerReference(gw *gatewayv1.Gateway) *metav1.OwnerReference {
 		Controller:         ptr.To(true),
 		BlockOwnerDeletion: ptr.To(true),
 	}
+}
+
+// ensureDeployment creates desired, or updates an existing one when its spec or
+// labels drifted. An unchanged Deployment is not rewritten, so a reconcile that
+// found nothing to do does not roll the pods.
+func (r *GatewayReconciler) ensureDeployment(ctx context.Context, desired *appsv1.Deployment) error {
+	current := &appsv1.Deployment{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	if equality.Semantic.DeepEqual(current.Spec, desired.Spec) && equality.Semantic.DeepEqual(current.Labels, desired.Labels) {
+		return nil
+	}
+	current.Spec = desired.Spec
+	current.Labels = desired.Labels
+	return r.Update(ctx, current)
+}
+
+func (r *GatewayReconciler) ensureService(ctx context.Context, desired *corev1.Service) error {
+	current := &corev1.Service{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	// ClusterIP is assigned by the API server, so only the fields this
+	// controller owns are overwritten.
+	if equality.Semantic.DeepEqual(current.Spec.Ports, desired.Spec.Ports) &&
+		equality.Semantic.DeepEqual(current.Spec.Selector, desired.Spec.Selector) &&
+		equality.Semantic.DeepEqual(current.Labels, desired.Labels) {
+		return nil
+	}
+	current.Spec.Ports = desired.Spec.Ports
+	current.Spec.Selector = desired.Spec.Selector
+	current.Labels = desired.Labels
+	return r.Update(ctx, current)
 }

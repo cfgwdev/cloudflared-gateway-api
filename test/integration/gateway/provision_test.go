@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -11,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -23,7 +25,7 @@ func TestProvisionCreatesTunnelAndConnector(t *testing.T) {
 	provisioner := newRecordingProvisioner()
 	reconciler := newGatewayReconciler(provisioner)
 
-	createGatewayClass(t, "test-provision", gateway.ControllerName, nil)
+	createGatewayClassWithDomain(t, "test-provision", "test-provision-config", "example.com")
 	createGateway(t, "test-provision", "provision")
 
 	reconcileWith(t, reconciler, "provision")
@@ -53,7 +55,7 @@ func TestProvisionIsIdempotent(t *testing.T) {
 	provisioner := newRecordingProvisioner()
 	reconciler := newGatewayReconciler(provisioner)
 
-	createGatewayClass(t, "test-provision-idempotent", gateway.ControllerName, nil)
+	createGatewayClassWithDomain(t, "test-provision-idempotent", "test-provision-idempotent-config", "example.com")
 	createGateway(t, "test-provision-idempotent", "provision-idempotent")
 
 	reconcileWith(t, reconciler, "provision-idempotent")
@@ -75,7 +77,7 @@ func TestProvisionTwoGatewaysDoNotCollide(t *testing.T) {
 	provisioner := newRecordingProvisioner()
 	reconciler := newGatewayReconciler(provisioner)
 
-	createGatewayClass(t, "test-provision-pair", gateway.ControllerName, nil)
+	createGatewayClassWithDomain(t, "test-provision-pair", "test-provision-pair-config", "example.com")
 	createGateway(t, "test-provision-pair", "pair-a")
 	createGateway(t, "test-provision-pair", "pair-b")
 
@@ -106,7 +108,7 @@ func TestTeardownDeletesRemoteStateBeforeFinalizer(t *testing.T) {
 	provisioner := newRecordingProvisioner()
 	reconciler := newGatewayReconciler(provisioner)
 
-	createGatewayClass(t, "test-teardown", gateway.ControllerName, nil)
+	createGatewayClassWithDomain(t, "test-teardown", "test-teardown-config", "example.com")
 	createGateway(t, "test-teardown", "teardown")
 
 	reconcileWith(t, reconciler, "teardown")
@@ -118,6 +120,8 @@ func TestTeardownDeletesRemoteStateBeforeFinalizer(t *testing.T) {
 	reconcileWith(t, reconciler, "teardown")
 
 	assert.Equal(t, []string{gateway.TunnelName(gw)}, provisioner.deletedTunnels())
+	assert.Equal(t, []string{"teardown-default.example.com"}, provisioner.removedHostnames(),
+		"teardown must remove the address it published")
 	assert.Empty(t, getGatewayOrNil(t, "teardown").Finalizers, "the finalizer must be released once the tunnel is gone")
 }
 
@@ -128,7 +132,7 @@ func TestTeardownKeepsFinalizerWhenCloudflareFails(t *testing.T) {
 	provisioner.failDeleteTunnel = errTestCloudflareUnavailable
 	reconciler := newGatewayReconciler(provisioner)
 
-	createGatewayClass(t, "test-teardown-fail", gateway.ControllerName, nil)
+	createGatewayClassWithDomain(t, "test-teardown-fail", "test-teardown-fail-config", "example.com")
 	createGateway(t, "test-teardown-fail", "teardown-fail")
 
 	reconcileWith(t, reconciler, "teardown-fail")
@@ -153,6 +157,8 @@ func newGatewayReconciler(provisioner gateway.CloudflareProvisioner) *gateway.Ga
 		Client:                     k8sClient,
 		Provisioner:                provisioner,
 		ClusterDomain:              "cluster.local",
+		DefaultProxyImage:          "ghcr.io/cfgwdev/cfgw-proxy:test",
+		DefaultProxyReplicas:       1,
 		CloudflaredImage:           "ghcr.io/cfgwdev/cloudflared:test",
 		CloudflaredImagePullPolicy: "IfNotPresent",
 		CloudflaredProtocol:        "auto",
@@ -185,7 +191,7 @@ func listConnectorDeployments(t *testing.T, gw *gatewayv1.Gateway) []appsv1.Depl
 	deployments := &appsv1.DeploymentList{}
 	require.NoError(t, k8sClient.List(testCtx, deployments,
 		client.InNamespace(gw.Namespace),
-		client.MatchingLabels(gateway.GatewayLabels(gw))), "list connector Deployments for %q", gw.Name)
+		client.MatchingLabels(gateway.ConnectorLabels(gw))), "list connector Deployments for %q", gw.Name)
 	return deployments.Items
 }
 
@@ -212,4 +218,134 @@ func requireGatewayCleanup(t *testing.T, gw *gatewayv1.Gateway) {
 		_ = k8sClient.Update(testCtx, current)
 		_ = client.IgnoreNotFound(k8sClient.Delete(testCtx, current))
 	})
+}
+
+// A configured Gateway ends up programmed, with exactly one routable address that
+// is also what was written to DNS.
+func TestGatewayProgrammedWithAddress(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-address", "test-address-config", "example.com")
+	createGateway(t, "test-address", "address")
+
+	reconcileWith(t, reconciler, "address")
+	reconcileWith(t, reconciler, "address")
+
+	gw := getGateway(t, "address")
+
+	programmed := findCondition(t, gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	assert.Equal(t, metav1.ConditionTrue, programmed.Status)
+	assert.Equal(t, string(gatewayv1.GatewayReasonProgrammed), programmed.Reason)
+	assert.Equal(t, gw.Generation, programmed.ObservedGeneration)
+
+	require.Len(t, gw.Status.Addresses, 1)
+	assert.Equal(t, "address-default.example.com", gw.Status.Addresses[0].Value)
+	require.NotNil(t, gw.Status.Addresses[0].Type)
+	assert.Equal(t, gatewayv1.HostnameAddressType, *gw.Status.Addresses[0].Type)
+
+	assert.Equal(t, []string{"address-default.example.com"}, provisioner.writtenHostnames())
+
+	assertOwnedByGateway(t, getDeployment(t, "default", gateway.ProxyName(gw)), gw)
+	assertOwnedByGateway(t, getService(t, "default", gateway.ProxyName(gw)), gw)
+
+	for _, listener := range gw.Status.Listeners {
+		condition := findCondition(t, listener.Conditions, string(gatewayv1.ListenerConditionProgrammed))
+		assert.Equal(t, metav1.ConditionTrue, condition.Status, "listener %q should be programmed", listener.Name)
+	}
+}
+
+// Without a usable zone nothing may reach DNS or Cloudflare at all, and the
+// reason must say why.
+func TestGatewayWithoutBaseDomainNotProgrammed(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClass(t, "test-no-domain", gateway.ControllerName, nil)
+	createGateway(t, "test-no-domain", "no-domain")
+
+	reconcileWith(t, reconciler, "no-domain")
+	reconcileWith(t, reconciler, "no-domain")
+
+	gw := getGateway(t, "no-domain")
+
+	programmed := findCondition(t, gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	assert.Equal(t, metav1.ConditionFalse, programmed.Status)
+	assert.Equal(t, string(gatewayv1.GatewayReasonAddressNotAssigned), programmed.Reason)
+	assert.Contains(t, programmed.Message, "parametersRef")
+
+	assert.Empty(t, gw.Status.Addresses)
+	assert.Empty(t, provisioner.writtenHostnames(), "nothing may be published into DNS without a zone")
+	assert.Empty(t, provisioner.ensuredTunnels(), "a Gateway that cannot be addressed provisions nothing")
+}
+
+// The accepted condition stays true while the Gateway is not programmed: the
+// listeners are valid, the infrastructure is what is missing.
+func TestGatewayNotProgrammedStillAccepted(t *testing.T) {
+	reconciler := newGatewayReconciler(newRecordingProvisioner())
+
+	createGatewayClass(t, "test-accepted-not-programmed", gateway.ControllerName, nil)
+	createGateway(t, "test-accepted-not-programmed", "accepted-not-programmed")
+
+	reconcileWith(t, reconciler, "accepted-not-programmed")
+	reconcileWith(t, reconciler, "accepted-not-programmed")
+
+	gw := getGateway(t, "accepted-not-programmed")
+	assert.Equal(t, metav1.ConditionTrue, findCondition(t, gw.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)).Status)
+	assert.Equal(t, metav1.ConditionFalse, findCondition(t, gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)).Status)
+}
+
+// Proxy image and replicas come from the GatewayClassConfig when it sets them.
+func TestProxySettingsComeFromGatewayClassConfig(t *testing.T) {
+	reconciler := newGatewayReconciler(newRecordingProvisioner())
+
+	config := &cfgwv1.GatewayClassConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-proxy-settings-config"},
+		Spec: cfgwv1.GatewayClassConfigSpec{
+			BaseDomain:    "example.com",
+			ProxyImage:    "ghcr.io/cfgwdev/cfgw-proxy:from-config",
+			ProxyReplicas: ptr.To(int32(3)),
+		},
+	}
+	require.NoError(t, k8sClient.Create(testCtx, config), "create GatewayClassConfig %q", config.Name)
+	requireCleanup(t, config)
+
+	createGatewayClass(t, "test-proxy-settings", gateway.ControllerName, &gatewayv1.ParametersReference{
+		Group: controllerGroup,
+		Kind:  "GatewayClassConfig",
+		Name:  config.Name,
+	})
+	createGateway(t, "test-proxy-settings", "proxy-settings")
+
+	reconcileWith(t, reconciler, "proxy-settings")
+	reconcileWith(t, reconciler, "proxy-settings")
+
+	gw := getGateway(t, "proxy-settings")
+	deployment := getDeployment(t, "default", gateway.ProxyName(gw))
+	assert.Equal(t, "ghcr.io/cfgwdev/cfgw-proxy:from-config", deployment.Spec.Template.Spec.Containers[0].Image)
+	require.NotNil(t, deployment.Spec.Replicas)
+	assert.Equal(t, int32(3), *deployment.Spec.Replicas)
+}
+
+func createGatewayClassWithDomain(t *testing.T, className string, configName string, baseDomain string) *gatewayv1.GatewayClass {
+	t.Helper()
+	config := &cfgwv1.GatewayClassConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: configName},
+		Spec:       cfgwv1.GatewayClassConfigSpec{BaseDomain: baseDomain},
+	}
+	require.NoError(t, k8sClient.Create(testCtx, config), "create GatewayClassConfig %q", configName)
+	requireCleanup(t, config)
+
+	return createGatewayClass(t, className, gateway.ControllerName, &gatewayv1.ParametersReference{
+		Group: controllerGroup,
+		Kind:  "GatewayClassConfig",
+		Name:  configName,
+	})
+}
+
+func getService(t *testing.T, namespace string, name string) *corev1.Service {
+	t.Helper()
+	service := &corev1.Service{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, service), "get Service %q", name)
+	return service
 }

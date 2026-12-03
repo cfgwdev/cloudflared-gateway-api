@@ -80,6 +80,18 @@ func (p *recordingProvisioner) DeleteDNS(_ context.Context, _ gateway.TunnelRef,
 	return nil
 }
 
+func (p *recordingProvisioner) writtenHostnames() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.written...)
+}
+
+func (p *recordingProvisioner) removedHostnames() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.removed...)
+}
+
 func (p *recordingProvisioner) ensuredTunnels() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

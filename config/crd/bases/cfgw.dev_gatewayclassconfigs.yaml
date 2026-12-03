@@ -50,6 +50,17 @@ spec:
                   Gateways that use the referring GatewayClass.
                 minLength: 1
                 type: string
+              proxyImage:
+                description: |-
+                  ProxyImage overrides the data-plane proxy image for the Gateways of the
+                  referring GatewayClass. Empty uses the controller default.
+                type: string
+              proxyReplicas:
+                description: |-
+                  ProxyReplicas overrides the replica count of the data-plane proxy. Unset
+                  uses the controller default.
+                format: int32
+                type: integer
             required:
             - baseDomain
             type: object

@@ -151,3 +151,50 @@ func StampListenerTransitionTimes(next, previous []gatewayv1.ListenerStatus, now
 		}
 	}
 }
+
+// MarkProgrammed flips the listeners that were accepted to Programmed. The
+// reconciler calls it once the data plane the listeners announce is actually up,
+// so a listener never claims to serve traffic before the tunnel and proxy exist.
+func MarkProgrammed(listeners []gatewayv1.ListenerStatus) {
+	for i := range listeners {
+		if !listenerAccepted(listeners[i]) {
+			continue
+		}
+		for j := range listeners[i].Conditions {
+			condition := &listeners[i].Conditions[j]
+			if condition.Type != string(gatewayv1.ListenerConditionProgrammed) {
+				continue
+			}
+			condition.Status = metav1.ConditionTrue
+			condition.Reason = string(gatewayv1.ListenerReasonProgrammed)
+			condition.Message = "Listener programmed: the Cloudflare tunnel, connector and proxy are running"
+		}
+	}
+}
+
+func listenerAccepted(status gatewayv1.ListenerStatus) bool {
+	for i := range status.Conditions {
+		condition := &status.Conditions[i]
+		if condition.Type == string(gatewayv1.ListenerConditionAccepted) && condition.Status == metav1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// GatewayProgrammedCondition reports whether the data plane of gw is up. The
+// reason distinguishes "waiting for configuration" from "waiting for a retry",
+// which is what a user needs to tell a misconfiguration from an outage.
+func GatewayProgrammedCondition(gw *gatewayv1.Gateway, reason gatewayv1.GatewayConditionReason, message string) metav1.Condition {
+	status := metav1.ConditionFalse
+	if reason == gatewayv1.GatewayReasonProgrammed {
+		status = metav1.ConditionTrue
+	}
+	return metav1.Condition{
+		Type:               string(gatewayv1.GatewayConditionProgrammed),
+		Status:             status,
+		Reason:             string(reason),
+		Message:            message,
+		ObservedGeneration: gw.Generation,
+	}
+}
