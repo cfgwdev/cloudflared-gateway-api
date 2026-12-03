@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -19,6 +21,7 @@ import (
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 type rootCmdFlags struct {
@@ -39,6 +42,18 @@ type rootCmdFlags struct {
 	dnsCommentTemplate          string
 	metricsBindAddress          string
 	healthProbeBindAddress      string
+}
+
+// newScheme returns the scheme shared by the manager and the controllers registered on it.
+func newScheme() (*runtime.Scheme, error) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		return s, err
+	}
+	if err := gatewayv1.Install(s); err != nil {
+		return s, err
+	}
+	return s, nil
 }
 
 func main() {
@@ -85,6 +100,12 @@ func main() {
 			logger := options.logger
 			logger.Info("logging verbosity", "level", options.logLevel)
 
+			scheme, err := newScheme()
+			if err != nil {
+				logger.Error(err, "unable to build scheme")
+				os.Exit(1)
+			}
+
 			cfg, err := config.GetConfig()
 			if err != nil {
 				logger.Error(err, "unable to get kubeconfig")
@@ -92,6 +113,7 @@ func main() {
 			}
 
 			mgr, err := manager.New(cfg, manager.Options{
+				Scheme: scheme,
 				Cache: cache.Options{
 					ByObject: map[client.Object]cache.ByObject{
 						&corev1.Secret{}: {
