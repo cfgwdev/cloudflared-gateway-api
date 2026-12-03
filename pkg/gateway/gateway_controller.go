@@ -37,6 +37,14 @@ type GatewayReconciler struct {
 	// GatewayClassConfig does not set them.
 	DefaultProxyImage    string
 	DefaultProxyReplicas int32
+
+	// The cloudflared connector settings, identical for every Gateway; only the
+	// names, labels and owner are per Gateway.
+	CloudflaredImage           string
+	CloudflaredImagePullPolicy string
+	CloudflaredProtocol        string
+	CloudflaredExtraArgs       []string
+	CloudflaredReplicas        int32
 }
 
 // Reconcile claims the Gateway, provisions its data plane, and tears the remote
@@ -84,6 +92,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
+	if err := r.provision(ctx, gw); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	listeners := ValidateListeners(gw)
 	StampListenerTransitionTimes(listeners, gw.Status.Listeners, metav1.Now())
 
@@ -116,12 +128,6 @@ func (r *GatewayReconciler) claimed(ctx context.Context, gw *gatewayv1.Gateway) 
 		return false, errors.Wrapf(err, "get GatewayClass %q", gw.Spec.GatewayClassName)
 	}
 	return gc.Spec.ControllerName == ControllerName, nil
-}
-
-// teardown removes the remote Cloudflare state of gw. The provisioning side
-// lands in the next task.
-func (r *GatewayReconciler) teardown(_ context.Context, _ *gatewayv1.Gateway) error {
-	return nil
 }
 
 // SetupWithManager registers the reconciler for every Gateway. Claiming is

@@ -21,6 +21,10 @@ const (
 	LabelGatewayNamespace = "cfgw.dev/gateway-namespace"
 )
 
+// ManagedByValue is the label value identifying this controller. It cannot be
+// ControllerName: a label value may not contain a slash.
+const ManagedByValue = "cfgw-controller"
+
 const (
 	tunnelNamePrefix    = "cfgw-gw-"
 	connectorNamePrefix = "cfgw-cloudflared-"
@@ -54,7 +58,7 @@ func TokenSecretName(gw *gatewayv1.Gateway) string {
 // for gw.
 func GatewayLabels(gw *gatewayv1.Gateway) map[string]string {
 	return map[string]string{
-		LabelManagedBy:        string(ControllerName),
+		LabelManagedBy:        ManagedByValue,
 		LabelGatewayName:      gw.Name,
 		LabelGatewayNamespace: gw.Namespace,
 	}

@@ -1,0 +1,99 @@
+package gateway_test
+
+import (
+	"context"
+	"sync"
+
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
+)
+
+// recordingProvisioner records what the reconciler asked Cloudflare to do and
+// can be told to fail, so call order, idempotence and failure handling are
+// assertable without touching the network.
+type recordingProvisioner struct {
+	gateway.NoopProvisioner
+
+	mu        sync.Mutex
+	ensured   []string
+	deleted   []string
+	catchAlls []string
+	written   []string
+	removed   []string
+
+	failDeleteTunnel error
+	tunnelIDs        map[string]string
+}
+
+func newRecordingProvisioner() *recordingProvisioner {
+	return &recordingProvisioner{tunnelIDs: map[string]string{}}
+}
+
+func (p *recordingProvisioner) EnsureTunnel(_ context.Context, tunnelName string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.ensured = append(p.ensured, tunnelName)
+	if id, ok := p.tunnelIDs[tunnelName]; ok {
+		return id, nil
+	}
+	id := "tunnel-id-" + tunnelName
+	p.tunnelIDs[tunnelName] = id
+	return id, nil
+}
+
+func (p *recordingProvisioner) DeleteTunnel(_ context.Context, tunnelName string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.failDeleteTunnel != nil {
+		return p.failDeleteTunnel
+	}
+	p.deleted = append(p.deleted, tunnelName)
+	return nil
+}
+
+func (p *recordingProvisioner) TunnelToken(_ context.Context, tunnel gateway.TunnelRef) (string, error) {
+	return "token-of-" + tunnel.Name, nil
+}
+
+func (p *recordingProvisioner) SetCatchAll(_ context.Context, _ gateway.TunnelRef, proxyTarget string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.catchAlls = append(p.catchAlls, proxyTarget)
+	return nil
+}
+
+func (p *recordingProvisioner) EnsureDNS(_ context.Context, _ gateway.TunnelRef, hostnames []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.written = append(p.written, hostnames...)
+	return nil
+}
+
+func (p *recordingProvisioner) DeleteDNS(_ context.Context, _ gateway.TunnelRef, hostnames []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.removed = append(p.removed, hostnames...)
+	return nil
+}
+
+func (p *recordingProvisioner) ensuredTunnels() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.ensured...)
+}
+
+func (p *recordingProvisioner) deletedTunnels() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.deleted...)
+}
+
+func (p *recordingProvisioner) catchAllTargets() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.catchAlls...)
+}

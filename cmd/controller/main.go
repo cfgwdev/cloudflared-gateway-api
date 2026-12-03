@@ -9,6 +9,7 @@ import (
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/coverage"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
+	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"
 	"github.com/spf13/cobra"
@@ -154,12 +155,23 @@ func main() {
 			if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
 				logger.Info("cloudflare-api-token or cloudflare-account-id is empty: Gateway provisioning is disabled")
 			} else {
+				cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
+				if err != nil {
+					logger.Error(err, "unable to build cloudflare client")
+					os.Exit(1)
+				}
+
 				if err := (&gateway.GatewayReconciler{
-					Client:               mgr.GetClient(),
-					Provisioner:          gateway.NoopProvisioner{},
-					ClusterDomain:        options.clusterDomain,
-					DefaultProxyImage:    options.proxyImage,
-					DefaultProxyReplicas: options.proxyReplicas,
+					Client:                     mgr.GetClient(),
+					Provisioner:                gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate),
+					ClusterDomain:              options.clusterDomain,
+					DefaultProxyImage:          options.proxyImage,
+					DefaultProxyReplicas:       options.proxyReplicas,
+					CloudflaredImage:           options.cloudflaredImage,
+					CloudflaredImagePullPolicy: options.cloudflaredImagePullPolicy,
+					CloudflaredProtocol:        options.cloudflaredProtocol,
+					CloudflaredExtraArgs:       options.cloudflaredExtraArgs,
+					CloudflaredReplicas:        options.cloudflaredReplicaCount,
 				}).SetupWithManager(mgr); err != nil {
 					logger.Error(err, "unable to set up gateway controller")
 					os.Exit(1)

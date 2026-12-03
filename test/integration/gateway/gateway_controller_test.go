@@ -10,7 +10,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -107,7 +106,7 @@ func createGateway(t *testing.T, gatewayClassName string, name string) *gatewayv
 		},
 	}
 	require.NoError(t, k8sClient.Create(testCtx, gw), "create Gateway %q", name)
-	requireCleanup(t, gw)
+	requireGatewayCleanup(t, gw)
 	return gw
 }
 
@@ -120,9 +119,7 @@ func getGateway(t *testing.T, name string) *gatewayv1.Gateway {
 
 func reconcileGateway(t *testing.T, name string) {
 	t.Helper()
-	reconciler := &gateway.GatewayReconciler{Client: k8sClient, Provisioner: gateway.NoopProvisioner{}}
-	_, err := reconciler.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: name}})
-	require.NoError(t, err, "reconcile Gateway %q", name)
+	reconcileWith(t, newGatewayReconciler(newRecordingProvisioner()), name)
 }
 
 // TestGatewayListenerStatus proves listener validation reaches the API server:
@@ -210,4 +207,15 @@ func findCondition(t *testing.T, conditions []metav1.Condition, conditionType st
 	condition := apimeta.FindStatusCondition(conditions, conditionType)
 	require.NotNil(t, condition, "no %s condition in %s", conditionType, formatConditions(conditions))
 	return condition
+}
+
+// getGatewayOrNil returns the Gateway, or an empty one when it is already gone:
+// after a successful teardown the object no longer exists.
+func getGatewayOrNil(t *testing.T, name string) *gatewayv1.Gateway {
+	t.Helper()
+	gw := &gatewayv1.Gateway{}
+	if err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: name}, gw); err != nil {
+		return &gatewayv1.Gateway{}
+	}
+	return gw
 }
