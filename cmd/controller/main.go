@@ -39,6 +39,8 @@ type rootCmdFlags struct {
 	clusterDomain               string
 	leaderElect                 bool
 	dnsCommentTemplate          string
+	proxyImage                  string
+	proxyReplicas               int32
 	metricsBindAddress          string
 	healthProbeBindAddress      string
 }
@@ -73,6 +75,8 @@ func main() {
 		cloudflaredReplicaCount:    1,
 		clusterDomain:              "cluster.local",
 		dnsCommentTemplate:         "managed by cloudflare-tunnel-ingress-controller, tunnel [{{.TunnelName}}]",
+		proxyImage:                 "ghcr.io/cfgwdev/cfgw-proxy:dev",
+		proxyReplicas:              1,
 		metricsBindAddress:         ":9090",
 		healthProbeBindAddress:     ":8081",
 	}
@@ -95,6 +99,8 @@ func main() {
 			options.clusterDomain = viper.GetString("cluster-domain")
 			options.leaderElect = viper.GetBool("leader-elect")
 			options.dnsCommentTemplate = viper.GetString("dns-comment-template")
+			options.proxyImage = viper.GetString("proxy-image")
+			options.proxyReplicas = viper.GetInt32("proxy-replicas")
 			options.metricsBindAddress = viper.GetString("metrics-bind-address")
 			options.healthProbeBindAddress = viper.GetString("health-probe-bind-address")
 
@@ -145,7 +151,22 @@ func main() {
 				os.Exit(1)
 			}
 
-			logger.Info("gatewayclass controller registered, starting manager")
+			if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
+				logger.Info("cloudflare-api-token or cloudflare-account-id is empty: Gateway provisioning is disabled")
+			} else {
+				if err := (&gateway.GatewayReconciler{
+					Client:               mgr.GetClient(),
+					Provisioner:          gateway.NoopProvisioner{},
+					ClusterDomain:        options.clusterDomain,
+					DefaultProxyImage:    options.proxyImage,
+					DefaultProxyReplicas: options.proxyReplicas,
+				}).SetupWithManager(mgr); err != nil {
+					logger.Error(err, "unable to set up gateway controller")
+					os.Exit(1)
+				}
+			}
+
+			logger.Info("controllers registered, starting manager")
 
 			// controller-runtime manager would graceful shutdown with signal by itself, no need to provide context
 			return mgr.Start(context.Background())
@@ -168,6 +189,8 @@ func main() {
 	rootCommand.PersistentFlags().StringVar(&options.metricsBindAddress, "metrics-bind-address", options.metricsBindAddress, "address for the metrics endpoint, set to 0 to disable")
 	rootCommand.PersistentFlags().StringVar(&options.healthProbeBindAddress, "health-probe-bind-address", options.healthProbeBindAddress, "address for the healthz/readyz endpoints, set to 0 to disable")
 	rootCommand.PersistentFlags().StringVar(&options.dnsCommentTemplate, "dns-comment-template", options.dnsCommentTemplate, "Go template for DNS record comments. Available variables: {{.TunnelName}}, {{.TunnelId}}, {{.Hostname}}. Set to empty string to disable. Note: Cloudflare limits comment length by plan (Free: 100, Pro/Biz/Ent: 500 chars). See https://developers.cloudflare.com/dns/manage-dns-records/reference/record-attributes/")
+	rootCommand.PersistentFlags().StringVar(&options.proxyImage, "proxy-image", options.proxyImage, "container image for the per-Gateway data plane proxy")
+	rootCommand.PersistentFlags().Int32Var(&options.proxyReplicas, "proxy-replicas", options.proxyReplicas, "replica count for the per-Gateway data plane proxy, overridden per GatewayClass by GatewayClassConfig")
 
 	viper.AutomaticEnv()
 	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))

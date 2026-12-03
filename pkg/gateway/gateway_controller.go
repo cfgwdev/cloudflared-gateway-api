@@ -1,0 +1,146 @@
+package gateway
+
+import (
+	"context"
+
+	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+)
+
+// Finalizer blocks deletion of a Gateway until the remote Cloudflare state it
+// caused (tunnel, DNS records) is gone. Owner references only cover in-cluster
+// objects, so without this the tunnel would leak on every Gateway deletion.
+const Finalizer = "cfgw.dev/finalizer"
+
+// GatewayReconciler provisions the data plane of the Gateways that claim
+// ControllerName through their GatewayClass.
+type GatewayReconciler struct {
+	client.Client
+
+	Provisioner CloudflareProvisioner
+
+	// ClusterDomain is used to build Service FQDNs inside the cluster.
+	ClusterDomain string
+	// DefaultProxyImage and DefaultProxyReplicas apply when the Gateway's
+	// GatewayClassConfig does not set them.
+	DefaultProxyImage    string
+	DefaultProxyReplicas int32
+}
+
+// Reconcile claims the Gateway, provisions its data plane, and tears the remote
+// state down when it is deleted.
+func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := ctrl.LoggerFrom(ctx)
+
+	gw := &gatewayv1.Gateway{}
+	if err := r.Get(ctx, req.NamespacedName, gw); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	claimed, err := r.claimed(ctx, gw)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !claimed {
+		return ctrl.Result{}, nil
+	}
+
+	if !gw.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(gw, Finalizer) {
+			return ctrl.Result{}, nil
+		}
+		if err := r.teardown(ctx, gw); err != nil {
+			// Keeping the finalizer is what stops Kubernetes from garbage
+			// collecting the in-cluster objects while the tunnel and its DNS
+			// records still exist.
+			return ctrl.Result{}, errors.Wrap(err, "teardown gateway")
+		}
+		controllerutil.RemoveFinalizer(gw, Finalizer)
+		if err := r.Update(ctx, gw); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.V(1).Info("gateway released", "namespace", gw.Namespace, "name", gw.Name)
+		return ctrl.Result{}, nil
+	}
+
+	if !controllerutil.ContainsFinalizer(gw, Finalizer) {
+		controllerutil.AddFinalizer(gw, Finalizer)
+		if err := r.Update(ctx, gw); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.V(1).Info("gateway claimed", "namespace", gw.Namespace, "name", gw.Name)
+		return ctrl.Result{}, nil
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// claimed reports whether the GatewayClass of gw names this implementation. A
+// class that does not exist yet claims nothing: the Gateway is reconciled again
+// once it appears, see gatewaysReferencing.
+func (r *GatewayReconciler) claimed(ctx context.Context, gw *gatewayv1.Gateway) (bool, error) {
+	gc := &gatewayv1.GatewayClass{}
+	err := r.Get(ctx, types.NamespacedName{Name: string(gw.Spec.GatewayClassName)}, gc)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, errors.Wrapf(err, "get GatewayClass %q", gw.Spec.GatewayClassName)
+	}
+	return gc.Spec.ControllerName == ControllerName, nil
+}
+
+// teardown removes the remote Cloudflare state of gw. The provisioning side
+// lands in the next task.
+func (r *GatewayReconciler) teardown(_ context.Context, _ *gatewayv1.Gateway) error {
+	return nil
+}
+
+// SetupWithManager registers the reconciler for every Gateway. Claiming is
+// decided in Reconcile rather than in a predicate because it needs the
+// GatewayClass, an object the event does not carry.
+func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("gateway").
+		For(&gatewayv1.Gateway{}).
+		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Secret{}).
+		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencing)).
+		Complete(r)
+}
+
+// gatewaysReferencing enqueues the Gateways whose gatewayClassName names the
+// changed GatewayClass, so a Gateway created before its class is still adopted.
+func (r *GatewayReconciler) gatewaysReferencing(ctx context.Context, obj client.Object) []reconcile.Request {
+	gc, ok := obj.(*gatewayv1.GatewayClass)
+	if !ok || gc.Spec.ControllerName != ControllerName {
+		return nil
+	}
+
+	gateways := &gatewayv1.GatewayList{}
+	if err := r.List(ctx, gateways); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list Gateways for GatewayClass change", "gatewayclass", gc.Name)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range gateways.Items {
+		gw := &gateways.Items[i]
+		if string(gw.Spec.GatewayClassName) != gc.Name {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name},
+		})
+	}
+	return requests
+}

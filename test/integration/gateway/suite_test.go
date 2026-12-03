@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/go-logr/logr"
@@ -29,6 +30,12 @@ var (
 	testScheme *runtime.Scheme
 	restConfig *rest.Config
 	k8sClient  client.Client
+)
+
+// Polling budget shared by every eventual assertion in the suite.
+const (
+	waitTimeout  = 30 * time.Second
+	waitInterval = 100 * time.Millisecond
 )
 
 // TestMain starts one envtest API server for the whole package and tears it down
