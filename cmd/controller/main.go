@@ -6,7 +6,9 @@ import (
 	"os"
 	"strings"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/coverage"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"
 	"github.com/spf13/cobra"
@@ -51,6 +53,9 @@ func newScheme() (*runtime.Scheme, error) {
 		return s, err
 	}
 	if err := gatewayv1.Install(s); err != nil {
+		return s, err
+	}
+	if err := cfgwv1.AddToScheme(s); err != nil {
 		return s, err
 	}
 	return s, nil
@@ -145,7 +150,12 @@ func main() {
 				os.Exit(1)
 			}
 
-			logger.Info("cloudflare-tunnel-ingress-controller start serving")
+			if err := (&gateway.GatewayClassReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+				logger.Error(err, "unable to set up gatewayclass controller")
+				os.Exit(1)
+			}
+
+			logger.Info("gatewayclass controller registered, starting manager")
 
 			// controller-runtime manager would graceful shutdown with signal by itself, no need to provide context
 			return mgr.Start(context.Background())

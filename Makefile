@@ -1,4 +1,5 @@
 E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
+ENVTEST_K8S_VERSION ?= 1.37.0
 
 .PHONY: setup
 setup:
@@ -15,7 +16,7 @@ image:
 
 .PHONY: unit-test
 unit-test:
-	CGO_ENABLED=1 go test -race ./pkg/... -coverprofile ./cover.out
+	CGO_ENABLED=1 go test -race ./pkg/... ./cmd/... -coverprofile ./cover.out
 
 # Fetch the envtest assets path in its own shell step, so a failed download
 # stops the build instead of running the tests with an empty KUBEBUILDER_ASSETS.

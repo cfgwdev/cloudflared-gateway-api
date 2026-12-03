@@ -3,15 +3,29 @@ package main
 import (
 	"testing"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-func TestSchemeHasGatewayAPI(t *testing.T) {
+func TestSchemeRegistersControllerGroups(t *testing.T) {
 	s, err := newScheme() // the helper main.go uses to build its manager scheme
-	assert.NoError(t, err, "newScheme should build the runtime scheme")
+	require.NoError(t, err, "newScheme should build the runtime scheme")
 
-	gvk := gatewayv1.SchemeGroupVersion.WithKind("GatewayClass")
-	_, err = s.New(gvk)
-	assert.NoError(t, err)
+	// Dropping any one of these builders leaves the manager unable to read the
+	// objects the controllers depend on.
+	gvks := []schema.GroupVersionKind{
+		gatewayv1.SchemeGroupVersion.WithKind("GatewayClass"),
+		corev1.SchemeGroupVersion.WithKind("Secret"),
+		cfgwv1.GroupVersion.WithKind("GatewayClassConfig"),
+	}
+
+	for _, gvk := range gvks {
+		obj, err := s.New(gvk)
+		assert.NoError(t, err, "scheme should know %s", gvk)
+		assert.NotNil(t, obj, "scheme returned no object for %s", gvk)
+	}
 }
