@@ -25,6 +25,9 @@ type CloudflareProvisioner interface {
 	// EnsureTunnel returns the ID of the tunnel called tunnelName, creating it
 	// when it does not exist.
 	EnsureTunnel(ctx context.Context, tunnelName string) (string, error)
+	// CleanupTunnelConnections drops the stale connections of tunnel, which is
+	// what lets a tunnel whose connector just stopped be deleted.
+	CleanupTunnelConnections(ctx context.Context, tunnel TunnelRef) error
 	// DeleteTunnel removes the tunnel called tunnelName, succeeding when it is
 	// already gone.
 	DeleteTunnel(ctx context.Context, tunnelName string) error
@@ -53,6 +56,8 @@ type CloudflareProvisioner interface {
 type NoopProvisioner struct{}
 
 func (NoopProvisioner) EnsureTunnel(context.Context, string) (string, error) { return "", nil }
+
+func (NoopProvisioner) CleanupTunnelConnections(context.Context, TunnelRef) error { return nil }
 
 func (NoopProvisioner) DeleteTunnel(context.Context, string) error { return nil }
 
@@ -92,6 +97,13 @@ func NewCloudflareProvisioner(logger logr.Logger, cfClient *cloudflare.API, acco
 
 func (p *cloudflareProvisioner) EnsureTunnel(ctx context.Context, tunnelName string) (string, error) {
 	return cloudflarecontroller.GetTunnelIdFromTunnelName(ctx, p.logger, p.cfClient, tunnelName, p.accountID)
+}
+
+func (p *cloudflareProvisioner) CleanupTunnelConnections(ctx context.Context, tunnel TunnelRef) error {
+	if tunnel.ID == "" {
+		return nil
+	}
+	return p.cfClient.CleanupTunnelConnections(ctx, cloudflare.AccountIdentifier(p.accountID), tunnel.ID)
 }
 
 func (p *cloudflareProvisioner) DeleteTunnel(ctx context.Context, tunnelName string) error {

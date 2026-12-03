@@ -12,7 +12,8 @@ import (
 
 func TestTunnelName(t *testing.T) {
 	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "edge"}}
-	assert.Equal(t, "cfgw-gw-team-a-edge", gateway.TunnelName(gw))
+	assert.Regexp(t, `^cfgw-gw-[0-9a-f]{6}-team-a-edge-[0-9a-f]{8}$`, gateway.TunnelName(gw))
+	assert.Equal(t, gateway.TunnelName(gw), gateway.TunnelName(gw.DeepCopy()))
 }
 
 // Two Gateways in one namespace must never share a composed name, or they would
@@ -67,4 +68,56 @@ func TestGatewayLabelsIdentifyTheGateway(t *testing.T) {
 	assert.Equal(t, "edge", labels[gateway.LabelGatewayName])
 	assert.Equal(t, "team-a", labels[gateway.LabelGatewayNamespace])
 	assert.Contains(t, labels, gateway.LabelManagedBy)
+}
+
+// A namespace and a name are joined by '-', which is legal inside both, so the
+// same composed string can come from two different Gateways. Tunnels live in the
+// Cloudflare account, not in a namespace, so such a pair must not share one.
+func TestTunnelNamesDoNotCollideAcrossNamespaces(t *testing.T) {
+	a := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "edge"}}
+	b := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "a-edge"}}
+
+	assert.NotEqual(t, gateway.TunnelName(a), gateway.TunnelName(b))
+}
+
+// A Gateway name is a DNS-1123 subdomain, so a dot is legal in it while being
+// illegal in a Service name. The derived objects must stay valid, and must not
+// collide with the dotless spelling of the same name.
+func TestDottedGatewayNamesProduceValidNames(t *testing.T) {
+	dotted := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "my.gw"}}
+	plain := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "my-gw"}}
+
+	for _, n := range []string{
+		gateway.ConnectorName(dotted),
+		gateway.ProxyName(dotted),
+		gateway.TokenSecretName(dotted),
+		gateway.TunnelName(dotted),
+		strings.SplitN(gateway.GatewayAddressHostname(dotted, "example.com"), ".", 2)[0],
+	} {
+		assert.NotContains(t, n, ".", "only the base domain may contain a dot")
+	}
+
+	assert.NotEqual(t, gateway.ProxyName(dotted), gateway.ProxyName(plain))
+	assert.NotEqual(t, gateway.GatewayAddressHostname(dotted, "example.com"), gateway.GatewayAddressHostname(plain, "example.com"))
+}
+
+// 253 characters is the longest legal Gateway name; the address label has no
+// equivalent budget, so it must be bounded too.
+func TestLongGatewayNamesStayValidEverywhere(t *testing.T) {
+	long := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{
+		Namespace: strings.Repeat("n", 63),
+		Name:      strings.Repeat("x", 253),
+	}}
+
+	for _, n := range []string{gateway.ConnectorName(long), gateway.ProxyName(long), gateway.TokenSecretName(long), gateway.TunnelName(long)} {
+		assert.LessOrEqual(t, len(n), 63)
+		assert.Regexp(t, `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, n)
+	}
+
+	label := strings.SplitN(gateway.GatewayAddressHostname(long, "example.com"), ".", 2)[0]
+	assert.LessOrEqual(t, len(label), 63, "the address label must be a valid DNS-1123 label")
+
+	labels := gateway.GatewayLabels(long)
+	assert.LessOrEqual(t, len(labels[gateway.LabelGatewayName]), 63, "a label value is capped at 63 characters")
+	assert.LessOrEqual(t, len(labels[gateway.LabelGatewayNamespace]), 63)
 }

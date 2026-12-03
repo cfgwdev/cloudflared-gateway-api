@@ -101,6 +101,9 @@ func ProxyService(gw *gatewayv1.Gateway) *corev1.Service {
 
 // GatewayAddressHostname is the routable hostname published in
 // status.addresses: unique per Gateway and namespace, inside the operator's zone.
+// A name that needs sanitising or truncation falls back to the hashed form, so the
+// label stays a valid DNS-1123 label whatever the Gateway is called.
 func GatewayAddressHostname(gw *gatewayv1.Gateway, baseDomain string) string {
-	return strings.ToLower(fmt.Sprintf("%s-%s.%s", gw.Name, gw.Namespace, baseDomain))
+	label := plainName("", strings.ToLower(gw.Name)+"-"+strings.ToLower(gw.Namespace), gw)
+	return fmt.Sprintf("%s.%s", label, strings.ToLower(baseDomain))
 }

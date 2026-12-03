@@ -5,11 +5,13 @@ import (
 	"testing"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -176,6 +178,15 @@ func getDeployment(t *testing.T, namespace string, name string) *appsv1.Deployme
 	t.Helper()
 	deployment := &appsv1.Deployment{}
 	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, deployment), "get Deployment %q", name)
+	return deployment
+}
+
+func getDeploymentOrNil(t *testing.T, namespace string, name string) *appsv1.Deployment {
+	t.Helper()
+	deployment := &appsv1.Deployment{}
+	if err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, deployment); err != nil {
+		return nil
+	}
 	return deployment
 }
 
@@ -355,26 +366,28 @@ func getService(t *testing.T, namespace string, name string) *corev1.Service {
 // controller's prefix.
 func TestOrphanSweepDeletesOnlyUnownedTunnels(t *testing.T) {
 	provisioner := newRecordingProvisioner()
-	provisioner.tunnelList = []gateway.TunnelRef{
-		{ID: "1", Name: "cfgw-gw-default-live"},
-		{ID: "2", Name: "cfgw-gw-default-gone"},
-		{ID: "3", Name: "someone-elses-tunnel"},
-	}
 	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
 
 	createGatewayClassWithDomain(t, "test-sweep", "test-sweep-config", "example.com")
-	createGateway(t, "test-sweep", "live")
+	live := createGateway(t, "test-sweep", "live")
+	gone := gateway.TunnelName(&gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gone"}})
+	provisioner.tunnelList = []gateway.TunnelRef{
+		{ID: "1", Name: gateway.TunnelName(live)},
+		{ID: "2", Name: gone},
+		{ID: "3", Name: "someone-elses-tunnel"},
+	}
 
 	require.NoError(t, sweeper.Sweep(testCtx))
 
-	assert.Equal(t, []string{"cfgw-gw-default-gone"}, provisioner.deletedTunnels())
+	assert.Equal(t, []string{gone}, provisioner.deletedTunnels())
 }
 
 // A Gateway on another implementation's GatewayClass is not ours, so its tunnel
 // is not live for us.
 func TestOrphanSweepIgnoresForeignGatewayTunnels(t *testing.T) {
 	provisioner := newRecordingProvisioner()
-	provisioner.tunnelList = []gateway.TunnelRef{{ID: "1", Name: "cfgw-gw-default-foreign"}}
+	foreign := gateway.TunnelName(&gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "foreign"}})
+	provisioner.tunnelList = []gateway.TunnelRef{{ID: "1", Name: foreign}}
 	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
 
 	createGatewayClass(t, "test-sweep-foreign", "example.com/other", nil)
@@ -382,7 +395,7 @@ func TestOrphanSweepIgnoresForeignGatewayTunnels(t *testing.T) {
 
 	require.NoError(t, sweeper.Sweep(testCtx))
 
-	assert.Equal(t, []string{"cfgw-gw-default-foreign"}, provisioner.deletedTunnels())
+	assert.Equal(t, []string{foreign}, provisioner.deletedTunnels())
 }
 
 // A programmed Gateway's published hostname must be reported live, or the sweep
@@ -401,4 +414,163 @@ func TestOrphanSweepKeepsLiveHostnames(t *testing.T) {
 	require.NoError(t, sweeper.Sweep(testCtx))
 
 	assert.Equal(t, []string{"swept-default.example.com"}, provisioner.swept())
+}
+
+// The tunnel of a Gateway that is being deleted is still live: its teardown is
+// in flight, and the sweep must not race the finalizer.
+func TestOrphanSweepKeepsTunnelOfTerminatingGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+
+	createGatewayClassWithDomain(t, "test-sweep-terminating", "test-sweep-terminating-config", "example.com")
+	gw := createGateway(t, "test-sweep-terminating", "terminating")
+	provisioner.tunnelList = []gateway.TunnelRef{{ID: "1", Name: gateway.TunnelName(gw)}}
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "terminating")
+
+	// The GatewayClass disappears first, which is what `kubectl delete -f`
+	// does. The finalizer is now the only proof that the tunnel is ours.
+	class := &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "test-sweep-terminating"}}
+	require.NoError(t, k8sClient.Delete(testCtx, class))
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "terminating"}, gw))
+	require.NoError(t, k8sClient.Delete(testCtx, gw))
+
+	require.NoError(t, sweeper.Sweep(testCtx))
+	assert.Empty(t, provisioner.deletedTunnels())
+}
+
+// A Gateway whose class is gone must still be deletable: our finalizer, not the
+// class, proves that the remote state is ours.
+func TestGatewayIsDeletedAfterItsClassIsGone(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-class-gone", "test-class-gone-config", "example.com")
+	gw := createGateway(t, "test-class-gone", "orphaned")
+	reconcileWith(t, reconciler, "orphaned")
+
+	class := &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "test-class-gone"}}
+	require.NoError(t, k8sClient.Delete(testCtx, class))
+
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "orphaned"}, gw))
+	require.NoError(t, k8sClient.Delete(testCtx, gw))
+
+	reconcileWith(t, reconciler, "orphaned")
+
+	err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "orphaned"}, &gatewayv1.Gateway{})
+	assert.True(t, apierrors.IsNotFound(err), "the Gateway must be released once teardown has run, got %v", err)
+	assert.Equal(t, []string{gateway.TunnelName(gw)}, provisioner.deletedTunnels())
+}
+
+// Cloudflare refuses to delete a tunnel that still has connections, and the
+// connector Deployment is ours to stop: it must be gone before the tunnel is
+// deleted, or every deletion would retry until the API gave up.
+func TestTeardownStopsConnectorBeforeDeletingTunnel(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-teardown-order", "test-teardown-order-config", "example.com")
+	gw := createGateway(t, "test-teardown-order", "ordered")
+	reconcileWith(t, reconciler, "ordered")
+	reconcileWith(t, reconciler, "ordered")
+	require.NotNil(t, getDeployment(t, "default", gateway.ConnectorName(gw)))
+
+	provisioner.failDeleteTunnel = errTestCloudflareUnavailable
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "ordered"}, gw))
+	require.NoError(t, k8sClient.Delete(testCtx, gw))
+
+	_, err := reconciler.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "ordered"}})
+	require.Error(t, err, "a failed tunnel deletion must keep the finalizer")
+
+	assert.Nil(t, getDeploymentOrNil(t, "default", gateway.ConnectorName(gw)),
+		"the connector must be stopped before the tunnel is deleted")
+}
+
+// The sweep takes its live hostnames from the spec as well as the status, so a
+// record whose status write has not landed yet is never deleted.
+func TestOrphanSweepKeepsHostnameMissingFromStatus(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+
+	createGatewayClassWithDomain(t, "test-sweep-status", "test-sweep-status-config", "example.com")
+	gw := createGateway(t, "test-sweep-status", "unwritten")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "unwritten")
+	reconcileWith(t, reconciler, "unwritten")
+
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "unwritten"}, gw))
+	gw.Status.Addresses = nil
+	require.NoError(t, k8sClient.Status().Update(testCtx, gw))
+
+	require.NoError(t, sweeper.Sweep(testCtx))
+	assert.Equal(t, []string{"unwritten-default.example.com"}, provisioner.swept())
+}
+
+// The steady state must not re-list the account's tunnels on every event: the
+// recorded tunnel id is what keeps a Deployment event from costing a API call.
+func TestTunnelLookupHappensOncePerGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-tunnel-id", "test-tunnel-id-config", "example.com")
+	createGateway(t, "test-tunnel-id", "cached")
+
+	for i := 0; i < 3; i++ {
+		reconcileWith(t, reconciler, "cached")
+	}
+
+	assert.Equal(t, 1, provisioner.ensureCalls(), "the tunnel id recorded on the Gateway must be reused")
+}
+
+// --cloudflared-deployment-config is part of the shipped CLI and the chart always
+// passes it, so dropping the loaded customization would silently ignore an
+// operator's pod template.
+func TestProvisionAppliesCloudflaredCustomization(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+	reconciler.CloudflaredCustomization = &controller.CloudflaredDeploymentConfig{
+		Tolerations: []corev1.Toleration{{
+			Key:      "dedicated",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "edge",
+			Effect:   corev1.TaintEffectNoSchedule,
+		}},
+	}
+
+	createGatewayClassWithDomain(t, "test-customization", "test-customization-config", "example.com")
+	gw := createGateway(t, "test-customization", "customized")
+	reconcileWith(t, reconciler, "customized")
+	reconcileWith(t, reconciler, "customized")
+
+	deployment := getDeployment(t, "default", gateway.ConnectorName(gw))
+	require.Len(t, deployment.Spec.Template.Spec.Tolerations, 1)
+	assert.Equal(t, "dedicated", deployment.Spec.Template.Spec.Tolerations[0].Key)
+}
+
+// Editing a GatewayClassConfig must reprogram the Gateways that read it, without
+// waiting for an unrelated event or a resync.
+func TestGatewayClassConfigChangeReprogramsGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+	startTestManager(t, reconciler.SetupWithManager)
+
+	createGatewayClassWithDomain(t, "test-config-watch", "test-config-watch-config", "example.com")
+	gw := createGateway(t, "test-config-watch", "watched")
+
+	require.Eventually(t, func() bool {
+		deployment := getDeploymentOrNil(t, "default", gateway.ProxyName(gw))
+		return deployment != nil && deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 1
+	}, waitTimeout, waitInterval, "the proxy was never created")
+
+	config := &cfgwv1.GatewayClassConfig{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Name: "test-config-watch-config"}, config))
+	config.Spec.ProxyReplicas = ptr.To(int32(3))
+	require.NoError(t, k8sClient.Update(testCtx, config))
+
+	require.Eventually(t, func() bool {
+		deployment := getDeploymentOrNil(t, "default", gateway.ProxyName(gw))
+		return deployment != nil && deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 3
+	}, waitTimeout, waitInterval, "a GatewayClassConfig edit never reached the proxy")
 }

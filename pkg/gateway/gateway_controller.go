@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -46,6 +48,10 @@ type GatewayReconciler struct {
 	CloudflaredProtocol        string
 	CloudflaredExtraArgs       []string
 	CloudflaredReplicas        int32
+	// CloudflaredCustomization is the operator's pod template override, loaded
+	// from --cloudflared-deployment-config; Hash identifies its content.
+	CloudflaredCustomization     *controller.CloudflaredDeploymentConfig
+	CloudflaredCustomizationHash string
 }
 
 // Reconcile claims the Gateway, provisions its data plane, and tears the remote
@@ -58,14 +64,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	claimed, err := r.claimed(ctx, gw)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !claimed {
-		return ctrl.Result{}, nil
-	}
-
+	// Deletion is decided before claiming: our finalizer, not the GatewayClass,
+	// is the proof that the remote state is ours. Deleting the class first — what
+	// `kubectl delete -f` and a Helm uninstall do — must not strand a Gateway in
+	// Terminating forever.
 	if !gw.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(gw, Finalizer) {
 			return ctrl.Result{}, nil
@@ -81,6 +83,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		logger.V(1).Info("gateway released", "namespace", gw.Namespace, "name", gw.Name)
+		return ctrl.Result{}, nil
+	}
+
+	claimed, err := r.claimed(ctx, gw)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !claimed {
 		return ctrl.Result{}, nil
 	}
 
@@ -176,7 +186,34 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Secret{}).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencing)).
+		Watches(&cfgwv1.GatewayClassConfig{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencingConfig)).
 		Complete(r)
+}
+
+// gatewaysReferencingConfig enqueues the Gateways of every class that reads the
+// changed configuration, so an edit to the base domain or the proxy settings is
+// applied instead of waiting for an unrelated event.
+func (r *GatewayReconciler) gatewaysReferencingConfig(ctx context.Context, obj client.Object) []reconcile.Request {
+	config, ok := obj.(*cfgwv1.GatewayClassConfig)
+	if !ok {
+		return nil
+	}
+
+	classes := &gatewayv1.GatewayClassList{}
+	if err := r.List(ctx, classes); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list GatewayClasses for GatewayClassConfig change", "gatewayclassconfig", config.Name)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range classes.Items {
+		gc := &classes.Items[i]
+		if gc.Spec.ControllerName != ControllerName || gc.Spec.ParametersRef == nil || gc.Spec.ParametersRef.Name != config.Name {
+			continue
+		}
+		requests = append(requests, r.gatewaysReferencing(ctx, gc)...)
+	}
+	return requests
 }
 
 // gatewaysReferencing enqueues the Gateways whose gatewayClassName names the

@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -91,18 +92,14 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 }
 
 // live returns the tunnel names and DNS hostnames of every Gateway this
-// controller claims. A Gateway that is terminating still exists, so its state is
-// live and the teardown finalizer, not the sweep, is what removes it.
+// controller owns. Ownership is proven by the finalizer, not by the
+// GatewayClass: a terminating Gateway still exists, and a Gateway whose class
+// was deleted first is still ours to clean up. The class only widens the set to
+// Gateways that are about to be claimed.
 func (s *OrphanSweeper) live(ctx context.Context) (sets.Set[string], sets.Set[string], error) {
-	classes := &gatewayv1.GatewayClassList{}
-	if err := s.List(ctx, classes); err != nil {
-		return nil, nil, errors.Wrap(err, "list GatewayClasses")
-	}
-	claimedClasses := sets.New[string]()
-	for i := range classes.Items {
-		if classes.Items[i].Spec.ControllerName == ControllerName {
-			claimedClasses.Insert(classes.Items[i].Name)
-		}
+	claimedClasses, baseDomains, err := s.ourClasses(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	gateways := &gatewayv1.GatewayList{}
@@ -114,13 +111,46 @@ func (s *OrphanSweeper) live(ctx context.Context) (sets.Set[string], sets.Set[st
 	hostnames := sets.New[string]()
 	for i := range gateways.Items {
 		gw := &gateways.Items[i]
-		if !claimedClasses.Has(string(gw.Spec.GatewayClassName)) {
+		className := string(gw.Spec.GatewayClassName)
+		if !claimedClasses.Has(className) && !controllerutil.ContainsFinalizer(gw, Finalizer) {
 			continue
 		}
 		tunnels.Insert(TunnelName(gw))
+
+		// The hostname is derived from the spec, not only from the status: a
+		// record whose status write has not landed yet is still ours to keep.
 		hostnames.Insert(GatewayHostnames(gw)...)
+		if baseDomain := baseDomains[className]; baseDomain != "" {
+			hostnames.Insert(GatewayAddressHostname(gw, baseDomain))
+		}
 	}
 	return tunnels, hostnames, nil
+}
+
+// ourClasses returns the names of the GatewayClasses this controller serves and
+// the base domain each one resolves to, so live hostnames can be derived without
+// a status address.
+func (s *OrphanSweeper) ourClasses(ctx context.Context) (sets.Set[string], map[string]string, error) {
+	classes := &gatewayv1.GatewayClassList{}
+	if err := s.List(ctx, classes); err != nil {
+		return nil, nil, errors.Wrap(err, "list GatewayClasses")
+	}
+
+	ours := sets.New[string]()
+	baseDomains := map[string]string{}
+	for i := range classes.Items {
+		gc := &classes.Items[i]
+		if gc.Spec.ControllerName != ControllerName {
+			continue
+		}
+		ours.Insert(gc.Name)
+		baseDomain, err := baseDomainOf(ctx, s.Client, gc)
+		if err != nil {
+			return nil, nil, err
+		}
+		baseDomains[gc.Name] = baseDomain
+	}
+	return ours, baseDomains, nil
 }
 
 // OrphanTunnels returns the tunnel names in existing that no live Gateway
@@ -129,7 +159,7 @@ func (s *OrphanSweeper) live(ctx context.Context) (sets.Set[string], sets.Set[st
 func OrphanTunnels(live sets.Set[string], existing []string) []string {
 	var orphans []string
 	for _, name := range existing {
-		if !strings.HasPrefix(name, tunnelNamePrefix) {
+		if !strings.HasPrefix(name, TunnelNamePrefix()) {
 			continue
 		}
 		if live.Has(name) {

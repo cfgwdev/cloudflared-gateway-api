@@ -20,14 +20,22 @@ type recordingProvisioner struct {
 	written   []string
 	removed   []string
 
-	failDeleteTunnel error
-	tunnelIDs        map[string]string
-	tunnelList       []gateway.TunnelRef
-	sweptHostnames   []string
+	failDeleteTunnel   error
+	tunnelIDs          map[string]string
+	tunnelList         []gateway.TunnelRef
+	sweptHostnames     []string
+	cleanedConnections []string
+	ensureTunnelCalls  int
 }
 
 func newRecordingProvisioner() *recordingProvisioner {
 	return &recordingProvisioner{tunnelIDs: map[string]string{}}
+}
+
+func (p *recordingProvisioner) ensureCalls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ensureTunnelCalls
 }
 
 func (p *recordingProvisioner) EnsureTunnel(_ context.Context, tunnelName string) (string, error) {
@@ -35,6 +43,7 @@ func (p *recordingProvisioner) EnsureTunnel(_ context.Context, tunnelName string
 	defer p.mu.Unlock()
 
 	p.ensured = append(p.ensured, tunnelName)
+	p.ensureTunnelCalls++
 	if id, ok := p.tunnelIDs[tunnelName]; ok {
 		return id, nil
 	}
@@ -79,6 +88,14 @@ func (p *recordingProvisioner) DeleteDNS(_ context.Context, _ gateway.TunnelRef,
 	defer p.mu.Unlock()
 
 	p.removed = append(p.removed, hostnames...)
+	return nil
+}
+
+func (p *recordingProvisioner) CleanupTunnelConnections(_ context.Context, tunnel gateway.TunnelRef) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.cleanedConnections = append(p.cleanedConnections, tunnel.Name)
 	return nil
 }
 

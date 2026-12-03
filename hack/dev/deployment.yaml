@@ -80,6 +80,12 @@ rules:
     verbs:
       - delete
   - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+  - apiGroups:
       - gateway.networking.k8s.io
     resources:
       - gateways
@@ -87,6 +93,8 @@ rules:
       - get
       - list
       - watch
+      - update
+      - patch
   - apiGroups:
       - gateway.networking.k8s.io
     resources:

@@ -7,15 +7,21 @@ import (
 	"strings"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/coverage"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"
+	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -152,40 +158,59 @@ func main() {
 				os.Exit(1)
 			}
 
+			// Without credentials the controller can accept GatewayClasses but
+			// provision nothing, which reads as a healthy install until a user
+			// wonders why no Gateway ever programs. Refuse to start instead.
 			if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
-				logger.Info("cloudflare-api-token or cloudflare-account-id is empty: Gateway provisioning is disabled")
-			} else {
-				cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
-				if err != nil {
-					logger.Error(err, "unable to build cloudflare client")
-					os.Exit(1)
-				}
+				logger.Error(nil, "cloudflare-api-token and cloudflare-account-id are required to provision Gateways")
+				os.Exit(1)
+			}
 
-				provisioner := gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
+			cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
+			if err != nil {
+				logger.Error(err, "unable to build cloudflare client")
+				os.Exit(1)
+			}
 
-				if err := (&gateway.GatewayReconciler{
-					Client:                     mgr.GetClient(),
-					Provisioner:                provisioner,
-					ClusterDomain:              options.clusterDomain,
-					DefaultProxyImage:          options.proxyImage,
-					DefaultProxyReplicas:       options.proxyReplicas,
-					CloudflaredImage:           options.cloudflaredImage,
-					CloudflaredImagePullPolicy: options.cloudflaredImagePullPolicy,
-					CloudflaredProtocol:        options.cloudflaredProtocol,
-					CloudflaredExtraArgs:       options.cloudflaredExtraArgs,
-					CloudflaredReplicas:        options.cloudflaredReplicaCount,
-				}).SetupWithManager(mgr); err != nil {
-					logger.Error(err, "unable to set up gateway controller")
-					os.Exit(1)
-				}
+			customization, customizationHash, err := controller.LoadCloudflaredDeploymentConfig(options.cloudflaredDeploymentConfig)
+			if err != nil {
+				logger.Error(err, "unable to load cloudflared deployment config")
+				os.Exit(1)
+			}
 
-				if err := mgr.Add(&gateway.OrphanSweeper{
-					Client:      mgr.GetClient(),
-					Provisioner: provisioner,
-				}); err != nil {
-					logger.Error(err, "unable to add orphan sweeper")
-					os.Exit(1)
-				}
+			identity, err := clusterIdentity(mgr.GetAPIReader())
+			if err != nil {
+				logger.Error(err, "unable to determine the cluster identity used in remote names")
+				os.Exit(1)
+			}
+			gateway.SetClusterIdentity(identity)
+
+			provisioner := gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
+
+			if err := (&gateway.GatewayReconciler{
+				Client:                       mgr.GetClient(),
+				Provisioner:                  provisioner,
+				ClusterDomain:                options.clusterDomain,
+				DefaultProxyImage:            options.proxyImage,
+				DefaultProxyReplicas:         options.proxyReplicas,
+				CloudflaredImage:             options.cloudflaredImage,
+				CloudflaredImagePullPolicy:   options.cloudflaredImagePullPolicy,
+				CloudflaredProtocol:          options.cloudflaredProtocol,
+				CloudflaredExtraArgs:         options.cloudflaredExtraArgs,
+				CloudflaredReplicas:          options.cloudflaredReplicaCount,
+				CloudflaredCustomization:     customization,
+				CloudflaredCustomizationHash: customizationHash,
+			}).SetupWithManager(mgr); err != nil {
+				logger.Error(err, "unable to set up gateway controller")
+				os.Exit(1)
+			}
+
+			if err := mgr.Add(&gateway.OrphanSweeper{
+				Client:      mgr.GetClient(),
+				Provisioner: provisioner,
+			}); err != nil {
+				logger.Error(err, "unable to add orphan sweeper")
+				os.Exit(1)
 			}
 
 			logger.Info("controllers registered, starting manager")
@@ -224,4 +249,16 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+}
+
+// clusterIdentity names this installation in remote state. The kube-system
+// namespace UID is unique per cluster, stable for its lifetime and needs no
+// configuration; the tag derived from it is what stops two clusters sharing one
+// Cloudflare account from sweeping each other's tunnels.
+func clusterIdentity(reader client.Reader) (string, error) {
+	namespace := &corev1.Namespace{}
+	if err := reader.Get(context.Background(), types.NamespacedName{Name: metav1.NamespaceSystem}, namespace); err != nil {
+		return "", errors.Wrap(err, "read the kube-system namespace")
+	}
+	return string(namespace.UID), nil
 }

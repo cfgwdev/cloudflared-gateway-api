@@ -69,6 +69,25 @@ func (r *GatewayReconciler) resolveClassConfig(ctx context.Context, gw *gatewayv
 	return config, nil
 }
 
+// baseDomainOf resolves the base domain of gc, returning "" when the class has no
+// usable configuration. Callers that only want to know which hostnames exist
+// treat that as "nothing to derive", never as a failure.
+func baseDomainOf(ctx context.Context, reader client.Reader, gc *gatewayv1.GatewayClass) (string, error) {
+	ref := gc.Spec.ParametersRef
+	if ref == nil || string(ref.Group) != cfgwv1.GroupVersion.Group || string(ref.Kind) != parametersKind {
+		return "", nil
+	}
+
+	config := &cfgwv1.GatewayClassConfig{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: ref.Name}, config); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", errors.Wrapf(err, "get GatewayClassConfig %q", ref.Name)
+	}
+	return strings.TrimSpace(config.Spec.BaseDomain), nil
+}
+
 // provision brings the per-Gateway data plane up and returns the address the
 // Gateway is reachable at. Every step is idempotent, so it runs on each
 // reconcile.
@@ -81,12 +100,18 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 	}
 	address := GatewayAddressHostname(gw, strings.TrimSpace(config.Spec.BaseDomain))
 
-	tunnel := TunnelRef{Name: TunnelName(gw)}
-	tunnelID, err := r.Provisioner.EnsureTunnel(ctx, tunnel.Name)
-	if err != nil {
-		return "", errors.Wrapf(err, "ensure tunnel %s", tunnel.Name)
+	// The tunnel id is recorded on the Gateway, so the steady state costs no
+	// name lookup: a full ListTunnels on every Deployment event would burn the
+	// API budget for nothing.
+	tunnel := TunnelRef{Name: TunnelName(gw), ID: gw.Annotations[TunnelIDAnnotation]}
+	tunnelID := tunnel.ID
+	if tunnelID == "" {
+		tunnelID, err = r.Provisioner.EnsureTunnel(ctx, tunnel.Name)
+		if err != nil {
+			return "", errors.Wrapf(err, "ensure tunnel %s", tunnel.Name)
+		}
+		tunnel.ID = tunnelID
 	}
-	tunnel.ID = tunnelID
 
 	if gw.Annotations[TunnelIDAnnotation] != tunnelID {
 		if gw.Annotations == nil {
@@ -100,6 +125,9 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 
 	token, err := r.Provisioner.TunnelToken(ctx, tunnel)
 	if err != nil {
+		// A recorded id that no longer resolves means the tunnel was deleted
+		// outside the controller. Forget it so the next reconcile rebuilds.
+		r.forgetTunnelID(ctx, gw)
 		return "", errors.Wrap(err, "fetch tunnel token")
 	}
 
@@ -124,9 +152,10 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 }
 
 // teardown removes the remote state of gw. DNS goes first: a tunnel deletion
-// leaves the records behind, and a failure at either step keeps the finalizer so
-// the whole teardown is retried instead of leaking.
+// leaves the records behind, and a failure at any step keeps the finalizer so the
+// whole teardown is retried instead of leaking.
 func (r *GatewayReconciler) teardown(ctx context.Context, gw *gatewayv1.Gateway) error {
+	logger := ctrl.LoggerFrom(ctx)
 	tunnel := TunnelRef{
 		Name: TunnelName(gw),
 		ID:   gw.Annotations[TunnelIDAnnotation],
@@ -135,8 +164,42 @@ func (r *GatewayReconciler) teardown(ctx context.Context, gw *gatewayv1.Gateway)
 	if err := r.Provisioner.DeleteDNS(ctx, tunnel, GatewayHostnames(gw)); err != nil {
 		return errors.Wrap(err, "delete gateway DNS records")
 	}
+
+	// Cloudflare refuses to delete a tunnel that still holds connections, and
+	// the connector Deployment is what holds them. Stop it, then let the retry
+	// that follows a failed deletion find the connections gone.
+	if err := r.stopConnector(ctx, gw); err != nil {
+		return err
+	}
+	if err := r.Provisioner.CleanupTunnelConnections(ctx, tunnel); err != nil {
+		logger.V(1).Info("unable to clean up tunnel connections, retrying", "tunnel-name", tunnel.Name, "error", err)
+	}
 	if err := r.Provisioner.DeleteTunnel(ctx, tunnel.Name); err != nil {
 		return errors.Wrapf(err, "delete tunnel %s", tunnel.Name)
+	}
+	return nil
+}
+
+// forgetTunnelID drops the recorded tunnel id, so a tunnel deleted behind the
+// controller's back is recreated instead of failing every later call.
+func (r *GatewayReconciler) forgetTunnelID(ctx context.Context, gw *gatewayv1.Gateway) {
+	if gw.Annotations[TunnelIDAnnotation] == "" {
+		return
+	}
+	delete(gw.Annotations, TunnelIDAnnotation)
+	if err := r.Update(ctx, gw); err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("unable to forget tunnel id", "namespace", gw.Namespace, "name", gw.Name, "error", err)
+	}
+}
+
+// stopConnector deletes the cloudflared Deployment of gw. The Deployment, its
+// ReplicaSet and its pods are all owned by the Gateway, so Kubernetes would
+// remove them anyway — but only after the finalizer is released, which is too
+// late for a tunnel that cannot be deleted while a connector is attached.
+func (r *GatewayReconciler) stopConnector(ctx context.Context, gw *gatewayv1.Gateway) error {
+	connector := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: ConnectorName(gw)}}
+	if err := r.Delete(ctx, connector); err != nil && !apierrors.IsNotFound(err) {
+		return errors.Wrap(err, "stop cloudflared connector")
 	}
 	return nil
 }
@@ -174,15 +237,17 @@ func (r *GatewayReconciler) ensureProxy(ctx context.Context, gw *gatewayv1.Gatew
 
 func (r *GatewayReconciler) connectorConfig(gw *gatewayv1.Gateway) controller.CloudflaredConfig {
 	return controller.CloudflaredConfig{
-		Name:            ConnectorName(gw),
-		TokenSecretName: TokenSecretName(gw),
-		Selector:        ConnectorLabels(gw),
-		Image:           r.CloudflaredImage,
-		ImagePullPolicy: r.CloudflaredImagePullPolicy,
-		Replicas:        r.CloudflaredReplicas,
-		Protocol:        r.CloudflaredProtocol,
-		ExtraArgs:       r.CloudflaredExtraArgs,
-		Owner:           gatewayOwnerReference(gw),
+		Name:              ConnectorName(gw),
+		TokenSecretName:   TokenSecretName(gw),
+		Selector:          ConnectorLabels(gw),
+		Image:             r.CloudflaredImage,
+		ImagePullPolicy:   r.CloudflaredImagePullPolicy,
+		Replicas:          r.CloudflaredReplicas,
+		Protocol:          r.CloudflaredProtocol,
+		ExtraArgs:         r.CloudflaredExtraArgs,
+		Customization:     r.CloudflaredCustomization,
+		CustomizationHash: r.CloudflaredCustomizationHash,
+		Owner:             gatewayOwnerReference(gw),
 	}
 }
 

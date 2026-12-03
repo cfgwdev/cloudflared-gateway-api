@@ -1,0 +1,72 @@
+package gateway_test
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The controller writes the finalizer and the tunnel id on the Gateway object
+// itself, so it needs update and patch on gateways, not only on
+// gateways/status. Without them every claimed Gateway fails on its first
+// reconcile and nothing is ever provisioned.
+func TestShippedRBACAllowsGatewayWrites(t *testing.T) {
+	for _, path := range []string{
+		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../hack/dev/deployment.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			granted := verbsOf(t, string(body), "gateways")
+			for _, verb := range []string{"get", "list", "watch", "update", "patch"} {
+				assert.Contains(t, granted, verb, "the gateways rule must grant %q", verb)
+			}
+		})
+	}
+}
+
+// The install identity comes from the kube-system namespace UID, so the shipped
+// RBAC has to let the controller read it.
+func TestShippedRBACAllowsReadingTheClusterIdentity(t *testing.T) {
+	body, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml")
+	require.NoError(t, err)
+
+	assert.Contains(t, verbsOf(t, string(body), "namespaces"), "get")
+}
+
+// verbsOf returns the verbs granted on resource by the rule that names it. The
+// files are Helm templates, so they are scanned rather than parsed.
+func verbsOf(t *testing.T, body string, resource string) map[string]bool {
+	t.Helper()
+
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "- "+resource {
+			continue
+		}
+		// The rule ends at the next apiGroups entry or the end of the document.
+		end := len(lines)
+		for j := i + 1; j < len(lines); j++ {
+			if strings.Contains(lines[j], "- apiGroups:") {
+				end = j
+				break
+			}
+		}
+		verbs := map[string]bool{}
+		for _, ruleLine := range lines[i:end] {
+			trimmed := strings.TrimSpace(ruleLine)
+			if strings.HasPrefix(trimmed, "- ") {
+				verbs[strings.TrimPrefix(trimmed, "- ")] = true
+			}
+		}
+		return verbs
+	}
+
+	t.Fatalf("no rule for %q", resource)
+	return nil
+}
