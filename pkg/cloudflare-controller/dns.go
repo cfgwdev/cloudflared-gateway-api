@@ -5,20 +5,20 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/STRRL/cloudflare-tunnel-ingress-controller/pkg/exposure"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
 )
 
-const ManagedRecordTXTPrefix = "_ctic_managed"
+const ManagedRecordTXTPrefix = "_cfgw_managed"
 
 type ManagedRecordTXTContent struct {
 	Controller string `json:"controller"`
 	Tunnel     string `json:"tunnel"`
 }
 
-const ControllerIdentifier = "strrl.dev/cloudflare-tunnel-ingress-controller"
+const ControllerIdentifier = "cfgw.dev/controller"
 
 // LegacyCommentFormat is the old comment-based ownership format.
 // Used for migration: records with this comment are recognized as managed by this controller.
@@ -45,7 +45,7 @@ type DNSOperationDelete struct {
 //
 // For each exposure hostname (e.g., 'dash.strrl.cloud'), it manages two records:
 // - CNAME: dash.strrl.cloud -> <tunnel-id>.cfargotunnel.com (proxied)
-// - TXT: _ctic_managed.dash.strrl.cloud -> JSON content identifying the controller and tunnel
+// - TXT: _cfgw_managed.dash.strrl.cloud -> JSON content identifying the controller and tunnel
 //
 // The TXT record is used to identify records managed by this controller.
 // Deletion only occurs when a matching TXT record exists for the current tunnel.
@@ -224,7 +224,7 @@ func dnsRecordsContainsHostname(records []cloudflare.DNSRecord, hostname string)
 }
 
 // managedTXTRecordName returns the name of the ownership TXT record that tracks
-// the given hostname, e.g. "_ctic_managed.dash.strrl.cloud".
+// the given hostname, e.g. "_cfgw_managed.dash.strrl.cloud".
 func managedTXTRecordName(hostname string) string {
 	return fmt.Sprintf("%s.%s", ManagedRecordTXTPrefix, hostname)
 }

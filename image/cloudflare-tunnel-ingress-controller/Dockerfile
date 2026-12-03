@@ -20,9 +20,9 @@ RUN --mount=type=cache,target=/go \
   CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH GO111MODULE=on \
   sh -c ' \
     if [ "$COVER" = "1" ]; then \
-      go build -cover -coverpkg=./... -o cloudflare-tunnel-ingress-controller ./cmd/cloudflare-tunnel-ingress-controller; \
+      go build -cover -coverpkg=./... -o cloudflare-tunnel-ingress-controller ./cmd/controller; \
     else \
-      go build -ldflags="-s -w" -o cloudflare-tunnel-ingress-controller ./cmd/cloudflare-tunnel-ingress-controller; \
+      go build -ldflags="-s -w" -o cloudflare-tunnel-ingress-controller ./cmd/controller; \
     fi \
   '
 

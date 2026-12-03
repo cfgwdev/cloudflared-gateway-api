@@ -34,11 +34,8 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - cloudflare-tunnel-ingress-controller
-            - --ingress-class={{ .Values.ingressClass.name }}
-            - --controller-class={{ .Values.ingressClass.controllerValue }}
             - --cloudflare-api-token=$(CLOUDFLARE_API_TOKEN)
             - --cloudflare-account-id=$(CLOUDFLARE_ACCOUNT_ID)
-            - --cloudflare-tunnel-name=$(CLOUDFLARE_TUNNEL_NAME)
             - --namespace=$(NAMESPACE)
             - --cloudflared-protocol={{ .Values.cloudflared.protocol }}
             - --cluster-domain={{ .Values.clusterDomain | default "cluster.local" }}
@@ -73,16 +70,6 @@ spec:
                   {{- else }}
                   name: cloudflare-api
                   key: cloudflare-account-id
-                  {{- end }}
-            - name: CLOUDFLARE_TUNNEL_NAME
-              valueFrom:
-                secretKeyRef:
-                  {{- if hasKey .Values.cloudflare "secretRef" }}
-                  name: {{ .Values.cloudflare.secretRef.name }}
-                  key: {{ .Values.cloudflare.secretRef.tunnelNameKey }}
-                  {{- else }}
-                  name: cloudflare-api
-                  key: cloudflare-tunnel-name
                   {{- end }}
             - name: NAMESPACE
               valueFrom:

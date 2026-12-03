@@ -345,7 +345,7 @@ func theControllerCreatesDNSRecords(ctx context.Context) error {
 	w.cfAPI = cfAPI
 	w.zoneID = zoneID
 
-	txtName := "_ctic_managed." + w.hostname
+	txtName := "_cfgw_managed." + w.hostname
 	return waitFor("managed DNS records created", 10*time.Minute, 10*time.Second, func() error {
 		cnameExists, err := dnsRecordExists(context.Background(), cfAPI, zoneID, "CNAME", w.hostname)
 		if err != nil {
@@ -391,7 +391,7 @@ func theControllerDeletesDNSRecords(ctx context.Context) error {
 		return fmt.Errorf("cloudflare api not initialised in this scenario")
 	}
 
-	txtName := "_ctic_managed." + w.hostname
+	txtName := "_cfgw_managed." + w.hostname
 	return waitFor("managed DNS records deleted", 10*time.Minute, 10*time.Second, func() error {
 		cnameExists, err := dnsRecordExists(context.Background(), w.cfAPI, w.zoneID, "CNAME", w.hostname)
 		if err != nil {

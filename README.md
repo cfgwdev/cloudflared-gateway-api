@@ -1,3 +1,8 @@
+> **This fork is becoming a Gateway API-only controller.** Ingress support has been
+> removed on this branch and the controller does not serve traffic yet. The
+> documentation below still describes the upstream Ingress behaviour and is being
+> rewritten in later plans.
+
 # Cloudflare Tunnel Ingress Controller
 
 TLDR; This project simplifies exposing Kubernetes services to the internet easily and securely using Cloudflare Tunnel.

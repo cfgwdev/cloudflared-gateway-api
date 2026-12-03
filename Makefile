@@ -1,4 +1,5 @@
 E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
+ENVTEST_K8S_VERSION ?= 1.37.0
 
 .PHONY: setup
 setup:
@@ -15,7 +16,7 @@ image:
 
 .PHONY: unit-test
 unit-test:
-	CGO_ENABLED=1 go test -race ./pkg/... -coverprofile ./cover.out
+	CGO_ENABLED=1 go test -race ./pkg/... ./cmd/... -coverprofile ./cover.out
 
 # Fetch the envtest assets path in its own shell step, so a failed download
 # stops the build instead of running the tests with an empty KUBEBUILDER_ASSETS.
@@ -36,6 +37,18 @@ e2e: e2e-image
 .PHONY: setup-envtest
 setup-envtest:
 	bash ./hack/install-setup-envtest.sh
+
+# Regenerate deepcopy code and the CRD, then publish the CRD to the Helm chart.
+# Helm installs crds/ before the templates and never upgrades it, so this copy
+# is what installs the GatewayClassConfig kind for a chart user.
+.PHONY: manifests
+manifests:
+	controller-gen object paths=./apis/...
+	controller-gen crd paths=./apis/... output:crd:artifacts:config=config/crd/bases
+	{ echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
+	  echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
+	  cat config/crd/bases/cfgw.dev_gatewayclassconfigs.yaml; } \
+	  > helm/cloudflare-tunnel-ingress-controller/crds/cfgw.dev_gatewayclassconfigs.yaml
 
 # Compile the Grafana dashboards from jsonnet sources into plain files
 # under mixin/dist. Requires the jsonnet binary.

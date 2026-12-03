@@ -29,22 +29,6 @@ rules:
       - list
       - watch
   - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-      - ingressclasses
-    verbs:
-      - get
-      - list
-      - watch
-      - update
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses/status
-    verbs:
-      - update
-  - apiGroups:
       - apps
     resources:
       - deployments
@@ -54,6 +38,29 @@ rules:
       - watch
       - update
       - create
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - gatewayclassconfigs
+    verbs:
+      - get
+      - list
+      - watch
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -106,11 +113,8 @@ spec:
           command:
             - cloudflare-tunnel-ingress-controller
             - -v=10
-            - --ingress-class=cloudflare-tunnel
-            - --controller-class=strrl.dev/cloudflare-tunnel-ingress-controller
             - --cloudflare-api-token=$(CLOUDFLARE_API_TOKEN)
             - --cloudflare-account-id=$(CLOUDFLARE_ACCOUNT_ID)
-            - --cloudflare-tunnel-name=$(CLOUDFLARE_TUNNEL_NAME)
             - --namespace=$(NAMESPACE)
           env:
             - name: CLOUDFLARED_REPLICA_COUNT
@@ -129,11 +133,6 @@ spec:
                 secretKeyRef:
                   name: cloudflare-api
                   key: cloudflare-account-id
-            - name: CLOUDFLARE_TUNNEL_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: cloudflare-api
-                  key: cloudflare-tunnel-name
             - name: NAMESPACE
               valueFrom:
                 fieldRef:
