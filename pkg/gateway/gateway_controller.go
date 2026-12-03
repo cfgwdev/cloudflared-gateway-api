@@ -6,7 +6,10 @@ import (
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,6 +83,22 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.V(1).Info("gateway claimed", "namespace", gw.Namespace, "name", gw.Name)
 		return ctrl.Result{}, nil
 	}
+
+	listeners := ValidateListeners(gw)
+	StampListenerTransitionTimes(listeners, gw.Status.Listeners, metav1.Now())
+
+	statusChanged := meta.SetStatusCondition(&gw.Status.Conditions, GatewayAcceptedCondition(gw, listeners))
+	if !equality.Semantic.DeepEqual(gw.Status.Listeners, listeners) {
+		gw.Status.Listeners = listeners
+		statusChanged = true
+	}
+	if !statusChanged {
+		return ctrl.Result{}, nil
+	}
+	if err := r.Status().Update(ctx, gw); err != nil {
+		return ctrl.Result{}, err
+	}
+	logger.V(1).Info("gateway status updated", "namespace", gw.Namespace, "name", gw.Name)
 
 	return ctrl.Result{}, nil
 }
