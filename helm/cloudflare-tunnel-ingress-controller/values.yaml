@@ -14,11 +14,6 @@ cloudflare:
   #   tunnelNameKey: tunnel_name
   #   apiTokenKey: api_token
 
-ingressClass:
-  name: cloudflare-tunnel
-  controllerValue: strrl.dev/cloudflare-tunnel-ingress-controller
-  isDefaultClass: false
-
 replicaCount: 1
 
 image:
