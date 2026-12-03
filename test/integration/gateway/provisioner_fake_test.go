@@ -22,6 +22,8 @@ type recordingProvisioner struct {
 
 	failDeleteTunnel error
 	tunnelIDs        map[string]string
+	tunnelList       []gateway.TunnelRef
+	sweptHostnames   []string
 }
 
 func newRecordingProvisioner() *recordingProvisioner {
@@ -78,6 +80,27 @@ func (p *recordingProvisioner) DeleteDNS(_ context.Context, _ gateway.TunnelRef,
 
 	p.removed = append(p.removed, hostnames...)
 	return nil
+}
+
+func (p *recordingProvisioner) ListTunnels(context.Context) ([]gateway.TunnelRef, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]gateway.TunnelRef(nil), p.tunnelList...), nil
+}
+
+func (p *recordingProvisioner) SweepOrphanDNS(_ context.Context, liveHostnames []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.sweptHostnames = append([]string(nil), liveHostnames...)
+	return nil
+}
+
+func (p *recordingProvisioner) swept() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.sweptHostnames...)
 }
 
 func (p *recordingProvisioner) writtenHostnames() []string {

@@ -161,9 +161,11 @@ func main() {
 					os.Exit(1)
 				}
 
+				provisioner := gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
+
 				if err := (&gateway.GatewayReconciler{
 					Client:                     mgr.GetClient(),
-					Provisioner:                gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate),
+					Provisioner:                provisioner,
 					ClusterDomain:              options.clusterDomain,
 					DefaultProxyImage:          options.proxyImage,
 					DefaultProxyReplicas:       options.proxyReplicas,
@@ -174,6 +176,14 @@ func main() {
 					CloudflaredReplicas:        options.cloudflaredReplicaCount,
 				}).SetupWithManager(mgr); err != nil {
 					logger.Error(err, "unable to set up gateway controller")
+					os.Exit(1)
+				}
+
+				if err := mgr.Add(&gateway.OrphanSweeper{
+					Client:      mgr.GetClient(),
+					Provisioner: provisioner,
+				}); err != nil {
+					logger.Error(err, "unable to add orphan sweeper")
 					os.Exit(1)
 				}
 			}

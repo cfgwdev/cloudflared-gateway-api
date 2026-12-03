@@ -349,3 +349,56 @@ func getService(t *testing.T, namespace string, name string) *corev1.Service {
 	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, service), "get Service %q", name)
 	return service
 }
+
+// The sweep is the safety net for a crash between "Gateway gone" and "finalizer
+// ran": it removes tunnels nothing claims, and never touches a name outside this
+// controller's prefix.
+func TestOrphanSweepDeletesOnlyUnownedTunnels(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	provisioner.tunnelList = []gateway.TunnelRef{
+		{ID: "1", Name: "cfgw-gw-default-live"},
+		{ID: "2", Name: "cfgw-gw-default-gone"},
+		{ID: "3", Name: "someone-elses-tunnel"},
+	}
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+
+	createGatewayClassWithDomain(t, "test-sweep", "test-sweep-config", "example.com")
+	createGateway(t, "test-sweep", "live")
+
+	require.NoError(t, sweeper.Sweep(testCtx))
+
+	assert.Equal(t, []string{"cfgw-gw-default-gone"}, provisioner.deletedTunnels())
+}
+
+// A Gateway on another implementation's GatewayClass is not ours, so its tunnel
+// is not live for us.
+func TestOrphanSweepIgnoresForeignGatewayTunnels(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	provisioner.tunnelList = []gateway.TunnelRef{{ID: "1", Name: "cfgw-gw-default-foreign"}}
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+
+	createGatewayClass(t, "test-sweep-foreign", "example.com/other", nil)
+	createGateway(t, "test-sweep-foreign", "foreign")
+
+	require.NoError(t, sweeper.Sweep(testCtx))
+
+	assert.Equal(t, []string{"cfgw-gw-default-foreign"}, provisioner.deletedTunnels())
+}
+
+// A programmed Gateway's published hostname must be reported live, or the sweep
+// would delete the DNS record of a Gateway that is serving traffic.
+func TestOrphanSweepKeepsLiveHostnames(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+
+	createGatewayClassWithDomain(t, "test-sweep-dns", "test-sweep-dns-config", "example.com")
+	createGateway(t, "test-sweep-dns", "swept")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "swept")
+	reconcileWith(t, reconciler, "swept")
+
+	require.NoError(t, sweeper.Sweep(testCtx))
+
+	assert.Equal(t, []string{"swept-default.example.com"}, provisioner.swept())
+}
