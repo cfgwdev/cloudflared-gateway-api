@@ -6,6 +6,7 @@ import (
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -218,4 +219,128 @@ func getGatewayOrNil(t *testing.T, name string) *gatewayv1.Gateway {
 		return &gatewayv1.Gateway{}
 	}
 	return gw
+}
+
+// reconcileGatewayFully reconciles twice: the first pass claims the Gateway by
+// adding the finalizer and returns, the second writes status.
+func reconcileGatewayFully(t *testing.T, name string) {
+	t.Helper()
+	reconcileGateway(t, name)
+	reconcileGateway(t, name)
+}
+
+// listenerStatusOf returns the reported status of one listener, or fails.
+func listenerStatusOf(t *testing.T, gw *gatewayv1.Gateway, name string) gatewayv1.ListenerStatus {
+	t.Helper()
+	for i := range gw.Status.Listeners {
+		if gw.Status.Listeners[i].Name == gatewayv1.SectionName(name) {
+			return gw.Status.Listeners[i]
+		}
+	}
+	require.FailNow(t, "no listener status reported", "listener %q, status %v", name, gw.Status.Listeners)
+	return gatewayv1.ListenerStatus{}
+}
+
+// The Gateway reports how many routes actually attach to each listener — the
+// number operators and the conformance suite read to know a route landed.
+func TestListenerAttachedRoutesCount(t *testing.T) {
+	createGatewayClass(t, "test-attached", gateway.ControllerName, nil)
+	createGateway(t, "test-attached", "attached-gw")
+
+	createRoute(t, "default", "attached-one", types.NamespacedName{Name: "attached-gw"})
+	createRoute(t, "default", "attached-two", types.NamespacedName{Name: "attached-gw"})
+
+	// A route in another namespace cannot attach to this listener, so it must
+	// not be counted.
+	createNamespace(t, "other-tenant", nil)
+	createRoute(t, "other-tenant", "attached-foreign", types.NamespacedName{Name: "attached-gw", Namespace: "default"})
+
+	reconcileRoute(t, "default", "attached-one")
+	reconcileRoute(t, "default", "attached-two")
+	reconcileRoute(t, "other-tenant", "attached-foreign")
+
+	reconcileGatewayFully(t, "attached-gw")
+
+	assert.EqualValues(t, 2, listenerStatusOf(t, getGateway(t, "attached-gw"), "http").AttachedRoutes)
+}
+
+// A route whose parentRef names one listener counts only for that listener, and a
+// rejected route is never counted.
+func TestAttachedRoutesCountPerListener(t *testing.T) {
+	createGatewayClass(t, "test-attached-per", gateway.ControllerName, nil)
+	gw := createGateway(t, "test-attached-per", "per-gw")
+	gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+		Name:     "second",
+		Protocol: gatewayv1.HTTPProtocolType,
+		Port:     8080,
+	})
+	require.NoError(t, k8sClient.Update(testCtx, gw))
+
+	route := createRoute(t, "default", "pinned", types.NamespacedName{Name: "per-gw"})
+	route.Spec.ParentRefs[0].SectionName = ptr.To(gatewayv1.SectionName("second"))
+	require.NoError(t, k8sClient.Update(testCtx, route))
+
+	rejected := createRoute(t, "default", "rejected", types.NamespacedName{Name: "per-gw"})
+	rejected.Spec.ParentRefs[0].SectionName = ptr.To(gatewayv1.SectionName("absent"))
+	require.NoError(t, k8sClient.Update(testCtx, rejected))
+
+	reconcileRoute(t, "default", "pinned")
+	reconcileRoute(t, "default", "rejected")
+	reconcileGatewayFully(t, "per-gw")
+
+	settled := getGateway(t, "per-gw")
+	assert.EqualValues(t, 0, listenerStatusOf(t, settled, "http").AttachedRoutes)
+	assert.EqualValues(t, 1, listenerStatusOf(t, settled, "second").AttachedRoutes)
+}
+
+// Counting must not thrash: with the same routes, a second reconcile leaves the
+// Gateway untouched.
+func TestAttachedRoutesCountIsIdempotent(t *testing.T) {
+	createGatewayClass(t, "test-attached-idem", gateway.ControllerName, nil)
+	createGateway(t, "test-attached-idem", "idem-count-gw")
+	createRoute(t, "default", "idem-count-route", types.NamespacedName{Name: "idem-count-gw"})
+	reconcileRoute(t, "default", "idem-count-route")
+
+	reconcileGatewayFully(t, "idem-count-gw")
+	settled := getGateway(t, "idem-count-gw")
+
+	reconcileGateway(t, "idem-count-gw")
+
+	assert.Equal(t, settled.ResourceVersion, getGateway(t, "idem-count-gw").ResourceVersion,
+		"an unchanged count must not rewrite the Gateway")
+}
+
+// In a real cluster nothing calls the reconciler by hand: creating a route has to
+// re-count the Gateway through the watch, or attachedRoutes reports zero forever.
+func TestAttachedRoutesUpdateOnRouteChangeThroughManager(t *testing.T) {
+	startTestManager(t,
+		newGatewayReconciler(newRecordingProvisioner()).SetupWithManager,
+		(&gateway.HTTPRouteReconciler{Client: k8sClient}).SetupWithManager,
+	)
+
+	createGatewayClassWithDomain(t, "test-attached-manager", "test-attached-manager-config", "example.com")
+	createGateway(t, "test-attached-manager", "manager-gw")
+	createRoute(t, "default", "manager-route", types.NamespacedName{Name: "manager-gw"})
+
+	require.Eventually(t, func() bool {
+		gw := &gatewayv1.Gateway{}
+		if err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "manager-gw"}, gw); err != nil {
+			return false
+		}
+		for i := range gw.Status.Listeners {
+			if gw.Status.Listeners[i].Name == "http" {
+				return gw.Status.Listeners[i].AttachedRoutes == 1
+			}
+		}
+		return false
+	}, waitTimeout, waitInterval, "the Gateway never counted the route")
+
+	// Delete while the manager is still running: once it stops, the finalizer can
+	// no longer be released and this Gateway would leak into the cluster-wide
+	// assertions of every later test.
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "manager-gw"}}
+	require.NoError(t, k8sClient.Delete(testCtx, gw))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "manager-gw"}, &gatewayv1.Gateway{}))
+	}, waitTimeout, waitInterval, "the Gateway was never released by its finalizer")
 }

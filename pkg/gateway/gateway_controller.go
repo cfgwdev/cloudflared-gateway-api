@@ -106,6 +106,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	address, provisionErr := r.provision(ctx, gw)
 
 	listeners := ValidateListeners(gw)
+	counts, err := CountAttachedRoutes(ctx, r.Client, gw)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	SetAttachedRoutes(listeners, counts)
 	if provisionErr == nil {
 		MarkProgrammed(listeners)
 	}
@@ -187,6 +192,7 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Secret{}).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencing)).
 		Watches(&cfgwv1.GatewayClassConfig{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencingConfig)).
+		Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysForRoute)).
 		Complete(r)
 }
 
@@ -238,6 +244,114 @@ func (r *GatewayReconciler) gatewaysReferencing(ctx context.Context, obj client.
 		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name},
+		})
+	}
+	return requests
+}
+
+// CountAttachedRoutes reports, per listener, how many HTTPRoutes attach to it. A
+// route only counts once it reports itself accepted on this parent, so the number
+// matches what the route says rather than a second opinion computed here.
+func CountAttachedRoutes(ctx context.Context, c client.Reader, gw *gatewayv1.Gateway) (map[gatewayv1.SectionName]int32, error) {
+	counts := make(map[gatewayv1.SectionName]int32, len(gw.Spec.Listeners))
+	for i := range gw.Spec.Listeners {
+		counts[gw.Spec.Listeners[i].Name] = 0
+	}
+
+	routes := &gatewayv1.HTTPRouteList{}
+	if err := c.List(ctx, routes); err != nil {
+		return nil, errors.Wrap(err, "list HTTPRoutes")
+	}
+
+	for i := range routes.Items {
+		route := &routes.Items[i]
+		ref, ok := parentRefToGateway(route, gw)
+		if !ok || !routeAcceptedOn(route, ref) {
+			continue
+		}
+
+		routeNs, err := readNamespace(ctx, c, route.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
+			counts[listener.Name]++
+		}
+	}
+	return counts, nil
+}
+
+func readNamespace(ctx context.Context, c client.Reader, name string) (*corev1.Namespace, error) {
+	namespace := &corev1.Namespace{}
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, errors.Wrapf(err, "get Namespace %q", name)
+	}
+	return namespace, nil
+}
+
+// parentRefToGateway returns the route's parentRef that names gw.
+func parentRefToGateway(route *gatewayv1.HTTPRoute, gw *gatewayv1.Gateway) (*gatewayv1.ParentReference, bool) {
+	for i := range route.Spec.ParentRefs {
+		ref := &route.Spec.ParentRefs[i]
+		namespace := route.Namespace
+		if ref.Namespace != nil {
+			namespace = string(*ref.Namespace)
+		}
+		if namespace == gw.Namespace && string(ref.Name) == gw.Name {
+			return ref, true
+		}
+	}
+	return nil, false
+}
+
+// routeAcceptedOn reports whether the route's own status says it accepted the
+// parent. The comparison ignores the group and kind defaults the API server
+// fills in, so the entry is found whether or not it was round-tripped.
+func routeAcceptedOn(route *gatewayv1.HTTPRoute, ref *gatewayv1.ParentReference) bool {
+	for i := range route.Status.Parents {
+		parent := &route.Status.Parents[i]
+		if parent.ControllerName != ControllerName || !sameParentRef(route, parent.ParentRef, *ref) {
+			continue
+		}
+		condition := meta.FindStatusCondition(parent.Conditions, string(gatewayv1.RouteConditionAccepted))
+		return condition != nil && condition.Status == metav1.ConditionTrue
+	}
+	return false
+}
+
+func sameParentRef(route *gatewayv1.HTTPRoute, a, b gatewayv1.ParentReference) bool {
+	return effectiveParentNamespace(route, a) == effectiveParentNamespace(route, b) &&
+		a.Name == b.Name &&
+		ptr.Deref(a.SectionName, "") == ptr.Deref(b.SectionName, "") &&
+		ptr.Deref(a.Port, 0) == ptr.Deref(b.Port, 0)
+}
+
+func effectiveParentNamespace(route *gatewayv1.HTTPRoute, ref gatewayv1.ParentReference) string {
+	if ref.Namespace != nil {
+		return string(*ref.Namespace)
+	}
+	return route.Namespace
+}
+
+// gatewaysForRoute enqueues the Gateway each parentRef of the route names, so a
+// route appearing, changing or disappearing re-counts on the Gateway.
+func (r *GatewayReconciler) gatewaysForRoute(ctx context.Context, obj client.Object) []reconcile.Request {
+	route, ok := obj.(*gatewayv1.HTTPRoute)
+	if !ok {
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range route.Spec.ParentRefs {
+		ref := &route.Spec.ParentRefs[i]
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: effectiveParentNamespace(route, *ref),
+				Name:      string(ref.Name),
+			},
 		})
 	}
 	return requests

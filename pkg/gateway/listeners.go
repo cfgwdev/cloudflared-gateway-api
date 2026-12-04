@@ -117,6 +117,15 @@ func GatewayAcceptedCondition(gw *gatewayv1.Gateway, listeners []gatewayv1.Liste
 	return condition
 }
 
+// SetAttachedRoutes writes the number of routes attached to each listener into
+// its status. The count comes from CountAttachedRoutes, so the listener status
+// reports what was actually accepted rather than what was declared.
+func SetAttachedRoutes(statuses []gatewayv1.ListenerStatus, counts map[gatewayv1.SectionName]int32) {
+	for i := range statuses {
+		statuses[i].AttachedRoutes = counts[statuses[i].Name]
+	}
+}
+
 // StampListenerTransitionTimes fills the required lastTransitionTime of every
 // condition in next, reusing the time the same condition already had in
 // previous when its status did not change. The Gateway API records a transition
