@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -114,7 +115,11 @@ func buildAccessPolicies(spec cfgwv1.AccessPolicySpec) ([]cloudflare.CreateAcces
 		if !cfgwv1.SelectsSomeone(effective) {
 			continue
 		}
-		include, err := accessSelectors(&effective)
+		include, err := accessSelectorsFrom(&effective, accessOrigin{
+			emails:        len(rule.Emails),
+			emailDomains:  len(rule.EmailDomains),
+			serviceTokens: len(rule.ServiceTokens),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("access rule %d include: %w", index, err)
 		}
@@ -180,22 +185,22 @@ func accessApprovalGroups(groups []cfgwv1.ApprovalGroup) []cloudflare.AccessAppr
 	return converted
 }
 
-// accessTerms accumulates Access terms in emission order, dropping repeats.
-// Identity is the term's own JSON, so two terms that mean the same thing collapse
-// into one no matter which field they came from, while first-occurrence order —
-// the order Access evaluates — survives. The same selector can reach a rule
-// through a flat v1 field and through include.*; Cloudflare would otherwise be
-// asked the same question twice and the dashboard would show a rule nobody wrote.
+// accessTerms accumulates Access terms in emission order. A repeat collapses only
+// when it crosses sources: one identity named by a deprecated v1 flat field and
+// again in include.* is one condition written twice, while a value duplicated
+// inside a single field is the bytes a v1-only spec has always sent and must keep
+// sending. First-occurrence order — the order Access evaluates — survives either
+// way. Identity is the term's own JSON.
 type accessTerms struct {
-	terms []interface{}
-	seen  map[string]bool
+	terms  []interface{}
+	owners map[string]string
 }
 
 func newAccessTerms() *accessTerms {
-	return &accessTerms{seen: map[string]bool{}}
+	return &accessTerms{owners: map[string]string{}}
 }
 
-func (t *accessTerms) add(term interface{}) error {
+func (t *accessTerms) add(source string, term interface{}) error {
 	identity, err := json.Marshal(term)
 	if err != nil {
 		// Unreachable for the typed selectors, and a raw term was just parsed
@@ -203,17 +208,32 @@ func (t *accessTerms) add(term interface{}) error {
 		// rather than be sent blind.
 		return err
 	}
-	if t.seen[string(identity)] {
+	owner, emitted := t.owners[string(identity)]
+	if emitted && owner != source {
 		return nil
 	}
-	t.seen[string(identity)] = true
+	if !emitted {
+		t.owners[string(identity)] = source
+	}
 	t.terms = append(t.terms, term)
 	return nil
 }
 
-// accessSelectors turns one selector set into Access terms. Which of the three
-// lists they land in decides their logic: include is OR, require is AND, exclude
-// is NOT. A nil set selects nobody and yields no terms.
+// accessOrigin counts how many leading values of each merged []string dimension
+// came from a v1 flat field. EffectiveInclude joins the flat values ahead of the
+// include ones, so these counts locate the seam of that merge without repeating
+// it: everything before the prefix was named by a flat field, everything after it
+// by include.*, and the two count as different sources for dedup.
+type accessOrigin struct {
+	emails        int
+	emailDomains  int
+	serviceTokens int
+}
+
+// accessSelectors turns one selector set into Access terms, treating the whole set
+// as a single source. Which of the three lists the terms land in decides their
+// logic: include is OR, require is AND, exclude is NOT. A nil set selects nobody
+// and yields no terms.
 //
 // The dimensions are emitted in a fixed order — the four v1 ones first, because a
 // spec that only uses them must keep producing exactly the terms it produced
@@ -221,53 +241,61 @@ func (t *accessTerms) add(term interface{}) error {
 // exactly as v1 did: MinLength refuses an empty value at admission, and sending
 // one Cloudflare rejects would fail the create after the previous policies had
 // already been deleted. A padded value is sent trimmed for the same reason.
-//
-// Raw is the escape hatch for dimensions Cloudflare supports but this API does
-// not model. Each entry is parsed and appended verbatim; an entry that does not
-// parse is an error, because guessing what it meant could widen access.
 func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
+	return accessSelectorsFrom(sel, accessOrigin{})
+}
+
+// accessSelectorsFrom is accessSelectors with the flat/include seam of a merged
+// selector set, so a repeat that crosses it collapses and a repeat inside one
+// field does not.
+//
+// Raw is the escape hatch for dimensions Cloudflare supports but this API does not
+// model. Each entry must be a non-empty JSON object and is appended verbatim;
+// anything else is an error, because a dropped term could narrow access and a
+// term Cloudflare rejects takes the whole policy rewrite down with it.
+func accessSelectorsFrom(sel *cfgwv1.AccessSelectors, origin accessOrigin) ([]interface{}, error) {
 	if sel == nil {
 		return nil, nil
 	}
 
 	terms := newAccessTerms()
-	for _, email := range sel.Emails {
+	for position, email := range sel.Emails {
 		if strings.TrimSpace(email) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupEmail{}
 		selector.Email.Email = strings.TrimSpace(email)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add(accessSource("emails", position, origin.emails), selector); err != nil {
 			return nil, err
 		}
 	}
-	for _, domain := range sel.EmailDomains {
+	for position, domain := range sel.EmailDomains {
 		if strings.TrimSpace(domain) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupEmailDomain{}
 		selector.EmailDomain.Domain = strings.TrimSpace(domain)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add(accessSource("emailDomains", position, origin.emailDomains), selector); err != nil {
 			return nil, err
 		}
 	}
 	if sel.Everyone != nil && *sel.Everyone {
-		if err := terms.add(cloudflare.AccessGroupEveryone{}); err != nil {
+		if err := terms.add("everyone", cloudflare.AccessGroupEveryone{}); err != nil {
 			return nil, err
 		}
 	}
-	for _, token := range sel.ServiceTokens {
+	for position, token := range sel.ServiceTokens {
 		if strings.TrimSpace(token) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupServiceToken{}
 		selector.ServiceToken.ID = strings.TrimSpace(token)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add(accessSource("serviceTokens", position, origin.serviceTokens), selector); err != nil {
 			return nil, err
 		}
 	}
 	if sel.AnyValidServiceToken != nil && *sel.AnyValidServiceToken {
-		if err := terms.add(cloudflare.AccessGroupAnyValidServiceToken{}); err != nil {
+		if err := terms.add("anyValidServiceToken", cloudflare.AccessGroupAnyValidServiceToken{}); err != nil {
 			return nil, err
 		}
 	}
@@ -277,7 +305,7 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupIP{}
 		selector.IP.IP = strings.TrimSpace(ipRange)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("ipRanges", selector); err != nil {
 			return nil, err
 		}
 	}
@@ -287,7 +315,7 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupGeo{}
 		selector.Geo.CountryCode = strings.TrimSpace(country)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("countries", selector); err != nil {
 			return nil, err
 		}
 	}
@@ -297,14 +325,14 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupLoginMethod{}
 		selector.LoginMethod.ID = strings.TrimSpace(loginMethod)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("loginMethods", selector); err != nil {
 			return nil, err
 		}
 	}
 	if sel.AuthMethod != nil && strings.TrimSpace(*sel.AuthMethod) != "" {
 		selector := cloudflare.AccessGroupAuthMethod{}
 		selector.AuthMethod.AuthMethod = strings.TrimSpace(*sel.AuthMethod)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("authMethod", selector); err != nil {
 			return nil, err
 		}
 	}
@@ -314,12 +342,12 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupDevicePosture{}
 		selector.DevicePosture.ID = strings.TrimSpace(posture)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("devicePostures", selector); err != nil {
 			return nil, err
 		}
 	}
 	if sel.ValidCertificate != nil && *sel.ValidCertificate {
-		if err := terms.add(cloudflare.AccessGroupCertificate{}); err != nil {
+		if err := terms.add("validCertificate", cloudflare.AccessGroupCertificate{}); err != nil {
 			return nil, err
 		}
 	}
@@ -329,7 +357,7 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupCertificateCommonName{}
 		selector.CommonName.CommonName = strings.TrimSpace(commonName)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("certificateCommonNames", selector); err != nil {
 			return nil, err
 		}
 	}
@@ -341,7 +369,7 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		selector.GitHubOrganization.Name = strings.TrimSpace(organization.Org)
 		selector.GitHubOrganization.Team = strings.TrimSpace(organization.Team)
 		selector.GitHubOrganization.IdentityProviderID = strings.TrimSpace(organization.IdentityProviderID)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("githubOrgs", selector); err != nil {
 			return nil, err
 		}
 	}
@@ -351,25 +379,44 @@ func accessSelectors(sel *cfgwv1.AccessSelectors) ([]interface{}, error) {
 		}
 		selector := cloudflare.AccessGroupAccessGroup{}
 		selector.Group.ID = strings.TrimSpace(group)
-		if err := terms.add(selector); err != nil {
+		if err := terms.add("accessGroups", selector); err != nil {
 			return nil, err
 		}
 	}
 	for index, raw := range sel.Raw {
-		// A blank entry names no condition at all, exactly as a blank email
-		// names no identity; SelectsSomeone does not count it either.
-		if strings.TrimSpace(string(raw.Raw)) == "" {
-			continue
-		}
 		var term interface{}
-		if err := json.Unmarshal(raw.Raw, &term); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(raw.Raw))
+		// Numbers stay literal text. raw exists for the dimensions this API does
+		// not model — a numeric user risk score among them — and a float64
+		// round-trip would rewrite 12345678901234567890 as 1.234567890123457e+19.
+		decoder.UseNumber()
+		if err := decoder.Decode(&term); err != nil {
 			return nil, fmt.Errorf("raw term %d: %w", index, err)
 		}
-		if err := terms.add(term); err != nil {
+		// null, "", 123, [] and {} all decode, and none of them names a selector.
+		// Cloudflare rejects such a term after replaceAccessPolicies has already
+		// deleted the previous policies, so the hostname would be left with none;
+		// failing here keeps it on the policies it already had.
+		object, isObject := term.(map[string]interface{})
+		if !isObject || len(object) == 0 {
+			return nil, fmt.Errorf("raw term %d: must be a non-empty JSON object", index)
+		}
+		if err := terms.add("raw", term); err != nil {
 			return nil, err
 		}
 	}
 	return terms.terms, nil
+}
+
+// accessSource labels where one value of a merged list came from. Values before
+// the flat prefix were named by a deprecated flat field, the rest by include.*;
+// the two are different sources on purpose, so the same address in both collapses
+// to one term while a duplicate inside one field survives.
+func accessSource(dimension string, position, flatValues int) string {
+	if position < flatValues {
+		return "flat." + dimension
+	}
+	return "include." + dimension
 }
 
 // ownedByThisInstall reports whether tags were stamped by this installation.

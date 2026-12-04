@@ -184,7 +184,6 @@ func TestAccessSelectorsSelectNothingWithoutPositiveSelectors(t *testing.T) {
 		"false flags":         {Everyone: ptr.To(false), AnyValidServiceToken: ptr.To(false), ValidCertificate: ptr.To(false)},
 		"blank auth method":   {AuthMethod: ptr.To("   ")},
 		"blank github org":    {GitHubOrgs: []cfgwv1.GitHubOrgRef{{Org: "  ", IdentityProviderID: "idp"}}},
-		"blank raw":           {Raw: []apiextensionsv1.JSON{{Raw: []byte("  ")}}},
 		"blank string values": {Emails: []string{""}, EmailDomains: []string{" "}, ServiceTokens: []string{"\t"}, IPRanges: []string{""}, Countries: []string{" "}, LoginMethods: []string{""}, DevicePostures: []string{" "}, CertificateCommonNames: []string{""}, AccessGroups: []string{" "}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -324,6 +323,31 @@ func TestFlatIncludeUnionedWithV2IncludeDedups(t *testing.T) {
 	require.JSONEq(t, `[{"everyone":{}}]`, jsonOf(t, flag[0].Include))
 }
 
+// Dedup is scoped to the seam between the deprecated flat fields and include.*: a
+// value written twice in one flat field is the bytes a v1 spec has always sent and
+// must keep sending, so collapsing it would change a v1 request.
+func TestDuplicateInsideOneFlatFieldStaysTwoTerms(t *testing.T) {
+	policies := buildPolicies(t, cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision:     cfgwv1.AccessDecisionAllow,
+		Emails:       []string{"dup@x.io", "dup@x.io"},
+		EmailDomains: []string{"example.com", "example.com"},
+		ServiceTokens: []string{
+			"token-id",
+			"token-id",
+		},
+	}}})
+
+	require.Len(t, policies, 1)
+	require.JSONEq(t, `[
+		{"email":{"email":"dup@x.io"}},
+		{"email":{"email":"dup@x.io"}},
+		{"email_domain":{"domain":"example.com"}},
+		{"email_domain":{"domain":"example.com"}},
+		{"service_token":{"token_id":"token-id"}},
+		{"service_token":{"token_id":"token-id"}}
+	]`, jsonOf(t, policies[0].Include))
+}
+
 // A raw term is the escape hatch for a dimension this API does not model. It
 // reaches Cloudflare verbatim, and it alone is enough to select someone.
 func TestAccessRawTermIsPassedThrough(t *testing.T) {
@@ -376,6 +400,70 @@ func TestAccessRawMalformedTermErrors(t *testing.T) {
 			require.Nil(t, policies, "a failed build must not hand back a partial policy list")
 		})
 	}
+}
+
+// A raw entry that parses but names no selector is not a term. null, "", 123, []
+// and {} all decode, and every one of them is rejected by Cloudflare — after
+// replaceAccessPolicies has already deleted the previous policies, which would
+// leave the hostname with none. Failing here keeps the old policies in place.
+func TestAccessRawTermMustNameACondition(t *testing.T) {
+	termNamingNothing := map[string]string{
+		"null":         `null`,
+		"empty object": `{}`,
+		"string":       `"x"`,
+		"number":       `123`,
+		"array":        `[]`,
+		"empty":        ``,
+		"blank":        `  `,
+	}
+
+	for name, raw := range termNamingNothing {
+		t.Run("converter/"+name, func(t *testing.T) {
+			terms, err := accessSelectors(&cfgwv1.AccessSelectors{
+				Raw: []apiextensionsv1.JSON{{Raw: []byte(raw)}},
+			})
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "raw term 0")
+			require.Nil(t, terms)
+		})
+	}
+
+	// The shapes that parse reach the converter through the selector gate, so a
+	// reconcile fails instead of creating a policy Cloudflare rejects.
+	for name, raw := range termNamingNothing {
+		t.Run("reconcile/"+name, func(t *testing.T) {
+			policies, err := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+				Decision: cfgwv1.AccessDecisionAllow,
+				Include:  &cfgwv1.AccessSelectors{Raw: []apiextensionsv1.JSON{{Raw: []byte(raw)}}},
+			}}})
+
+			if raw == `` || raw == `  ` {
+				// A blank entry names no selector at all, so the rule selects
+				// nobody and is dropped before it reaches the converter. The
+				// converter still refuses the bytes, as asserted above.
+				require.NoError(t, err)
+				require.Empty(t, policies)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "must be a non-empty JSON object")
+			require.Nil(t, policies, "a failed build must not hand back a partial policy list")
+		})
+	}
+}
+
+// raw is the escape hatch for the numeric dimensions this API does not model, such
+// as a user risk score. Decoding into float64 would round a large integer, so the
+// term must keep its literal digits.
+func TestAccessRawTermKeepsNumericPrecision(t *testing.T) {
+	policies := buildPolicies(t, cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision: cfgwv1.AccessDecisionAllow,
+		Include:  &cfgwv1.AccessSelectors{Raw: []apiextensionsv1.JSON{{Raw: []byte(`{"risk":{"score":12345678901234567890}}`)}}},
+	}}})
+
+	require.Len(t, policies, 1)
+	require.Equal(t, `[{"risk":{"score":12345678901234567890}}]`, jsonOf(t, policies[0].Include))
 }
 
 // Building the policies is pure and happens before any write: a spec that cannot
@@ -453,12 +541,14 @@ func TestBuildAccessPoliciesPassesApprovalGroupsThroughUnchanged(t *testing.T) {
 // terms in the same order, no require, no exclude, no knob, and an application
 // carrying none of the new fields. These goldens were captured from the pre-v2
 // builder and are asserted as literals — re-running a builder against itself would
-// prove nothing.
+// prove nothing. The third rule duplicates a value inside one flat field, which the
+// pre-v2 builder emitted twice; cross-source dedup must not reach inside it.
 func TestV1FlatSpecProducesIdenticalTerms(t *testing.T) {
 	SetClusterIdentity("cluster-x")
 	spec := cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{
 		{Decision: cfgwv1.AccessDecisionAllow, Emails: []string{"a@x.io"}, EmailDomains: []string{"example.com"}},
 		{Decision: cfgwv1.AccessDecisionBypass, Everyone: ptr.To(true), ServiceTokens: []string{"token-id"}},
+		{Decision: cfgwv1.AccessDecisionAllow, Emails: []string{"dup@x.io", "dup@x.io"}},
 	}}
 
 	require.JSONEq(t, `{
@@ -502,6 +592,18 @@ func TestV1FlatSpecProducesIdenticalTerms(t *testing.T) {
 			],
 			"exclude": null,
 			"require": null
+		},
+		{
+			"precedence": 3,
+			"decision": "allow",
+			"name": "cfgw: allow 2",
+			"approval_groups": null,
+			"include": [
+				{"email": {"email": "dup@x.io"}},
+				{"email": {"email": "dup@x.io"}}
+			],
+			"exclude": null,
+			"require": null
 		}
 	]`, jsonOf(t, buildPolicies(t, spec)))
 }
@@ -514,7 +616,7 @@ func TestBuildAccessPoliciesMapsSelectorsAndDecision(t *testing.T) {
 
 	require.Len(t, pols, 2)
 	require.Equal(t, "allow", pols[0].Decision)
-	require.Len(t, pols[0].Include, 2) // email-domain + email
+	require.Len(t, pols[0].Include, 2) // email + email-domain
 	require.Equal(t, "bypass", pols[1].Decision)
 }
 
