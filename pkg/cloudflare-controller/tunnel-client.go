@@ -344,13 +344,16 @@ func sortIngressRules(a, b cloudflare.UnvalidatedIngressRule) int {
 }
 
 // catchAllIngressRules is the whole tunnel configuration of a per-Gateway
-// tunnel: every hostname goes to the data-plane proxy, and anything the proxy
-// cannot match is answered by the trailing 404. Routing lives in the proxy, so
-// route churn never rewrites this.
+// tunnel: every hostname goes to the data-plane proxy. Routing lives in the
+// proxy, so route churn never rewrites this.
+//
+// There is deliberately no trailing `http_status:404` rule. Cloudflare rejects a
+// catch-all that is followed by another rule ("Rule #1 is matching the hostname
+// ”, but this will match every hostname", error 1056), and the proxy already
+// answers 404 for a host it cannot match.
 func catchAllIngressRules(proxyTarget string) []cloudflare.UnvalidatedIngressRule {
 	return []cloudflare.UnvalidatedIngressRule{
 		{Service: proxyTarget},
-		{Service: "http_status:404"},
 	}
 }
 

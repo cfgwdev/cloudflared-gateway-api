@@ -221,16 +221,20 @@ func Test_sortIngressRules(t *testing.T) {
 	}
 }
 
-// The per-Gateway tunnel carries exactly one catch-all rule plus the 404
-// fallback, so route churn never touches the tunnel configuration.
+// The per-Gateway tunnel carries exactly one rule: every hostname goes to the
+// proxy, which is what makes route churn invisible to the tunnel. A trailing
+// `http_status:404` rule is not just redundant (the proxy already fails closed
+// on an unknown host) — Cloudflare rejects a catch-all that is followed by
+// another rule, because the rules after it could never trigger.
 func TestCatchAllIngressRules(t *testing.T) {
 	rules := catchAllIngressRules("http://cfgw-proxy-edge.default.svc.cluster.local:8080")
 
 	assert.Equal(t, []cloudflare.UnvalidatedIngressRule{
 		{Service: "http://cfgw-proxy-edge.default.svc.cluster.local:8080"},
-		{Service: "http_status:404"},
 	}, rules)
 	assert.Equal(t, "", rules[0].Hostname, "a catch-all matches every hostname")
+	assert.Equal(t, "http://cfgw-proxy-edge.default.svc.cluster.local:8080", rules[len(rules)-1].Service,
+		"the catch-all must be the last rule, or Cloudflare rejects the configuration")
 }
 
 func TestTunnelIDFromTunnels(t *testing.T) {
