@@ -106,6 +106,11 @@ func AttachedListeners(gw *gatewayv1.Gateway, route *gatewayv1.HTTPRoute, routeN
 		if ref != nil && !parentRefSelectsListener(ref, listener) {
 			continue
 		}
+		// A listener this controller cannot serve reports Accepted=False, so a
+		// route attaching to it would contradict the Gateway's own status.
+		if status := validateListener(&listener); !listenerAccepted(status) {
+			continue
+		}
 		if !RouteAllowedByListener(gw, listener, route, routeNs) {
 			continue
 		}
@@ -152,7 +157,11 @@ func intersectHostname(a, b gatewayv1.Hostname) (string, bool) {
 		return "", false
 	default:
 		// Both wildcards: the longer suffix covers fewer names, so it is the
-		// intersection. A wildcard never matches its own parent domain.
+		// intersection. A wildcard never matches its own parent domain, but two
+		// identical wildcards cover exactly the same names.
+		if aSuffix == bSuffix {
+			return "*." + aSuffix, true
+		}
 		if isSubdomainOf(aSuffix, bSuffix) {
 			return "*." + aSuffix, true
 		}

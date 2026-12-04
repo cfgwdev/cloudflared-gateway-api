@@ -189,7 +189,7 @@ func (t *TunnelClient) updateDNSCNAMERecord(ctx context.Context, exposures []exp
 			t.logger.V(3).Info("DNS management disabled for exposure, skipping DNS reconciliation", "hostname", item.Hostname)
 			continue
 		} else {
-			return errors.Errorf("hostname %s not belong to any zone", item.Hostname)
+			return errors.Wrapf(ErrHostnameOutsideManagedZones, "hostname %s does not belong to any zone this account manages", item.Hostname)
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
@@ -149,11 +150,26 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 		return "", err
 	}
 	if err := r.Provisioner.EnsureDNS(ctx, tunnel, hostnames); err != nil {
-		return "", errors.Wrapf(err, "publish DNS records for %s", strings.Join(hostnames, ", "))
+		// A hostname another tunnel owns, or one outside every zone this account
+		// manages, leaves the Gateway itself healthy: its address was written, so
+		// failing the whole provision would report a working Gateway as broken and
+		// retry the same conflict forever.
+		if !isUnpublishableHostname(err) {
+			return "", errors.Wrapf(err, "publish DNS records for %s", strings.Join(hostnames, ", "))
+		}
+		r.warn(gw, "DNSConflict", err.Error())
+		logger.Error(err, "left hostnames unpublished", "namespace", gw.Namespace, "name", gw.Name)
 	}
 
 	logger.V(1).Info("gateway data plane provisioned", "namespace", gw.Namespace, "name", gw.Name, "tunnel-id", tunnelID, "address", address)
 	return address, nil
+}
+
+// isUnpublishableHostname reports an error that concerns individual hostnames
+// rather than the Gateway.
+func isUnpublishableHostname(err error) bool {
+	return errors.Is(err, cloudflarecontroller.ErrHostnameOwnedByAnotherTunnel) ||
+		errors.Is(err, cloudflarecontroller.ErrHostnameOutsideManagedZones)
 }
 
 // teardown removes the remote state of gw. DNS goes first: a tunnel deletion
@@ -226,8 +242,8 @@ func ServedHostnames(ctx context.Context, c client.Reader, gw *gatewayv1.Gateway
 
 	for i := range routes.Items {
 		route := &routes.Items[i]
-		ref, ok := parentRefToGateway(route, gw)
-		if !ok || !routeAcceptedOn(route, ref) || !routeResolvedOn(route, ref) {
+		refs := parentRefsToGateway(route, gw)
+		if len(refs) == 0 {
 			continue
 		}
 
@@ -235,12 +251,17 @@ func ServedHostnames(ctx context.Context, c client.Reader, gw *gatewayv1.Gateway
 		if err != nil {
 			return nil, err
 		}
-		for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
-			names, ok := IntersectingHostnames(listener, route)
-			if !ok {
+		for _, ref := range refs {
+			if !routeAcceptedOn(route, ref) || !routeResolvedOn(route, ref) {
 				continue
 			}
-			hostnames = append(hostnames, names...)
+			for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
+				names, ok := IntersectingHostnames(listener, route)
+				if !ok {
+					continue
+				}
+				hostnames = append(hostnames, names...)
+			}
 		}
 	}
 	return dedupe(hostnames), nil

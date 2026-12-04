@@ -258,7 +258,7 @@ func Test_syncDNSRecord(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "always update existing record with TXT",
+			name: "do not rewrite a record that already matches",
 			args: args{
 				logger: logr.Discard(),
 				exposures: []exposure.Exposure{
@@ -287,26 +287,7 @@ func Test_syncDNSRecord(t *testing.T) {
 				tunnelName: "tunnel-in-test",
 			},
 			wantCreate: nil,
-			wantUpdate: []DNSOperationUpdate{
-				{
-					OldRecord: cloudflare.DNSRecord{
-						Name:    "test.example.com",
-						Type:    "CNAME",
-						Content: WhateverTunnelDomain,
-					},
-					Type:    "CNAME",
-					Content: WhateverTunnelDomain,
-				},
-				{
-					OldRecord: cloudflare.DNSRecord{
-						Name:    "_cfgw_managed.test.example.com",
-						Type:    "TXT",
-						Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
-					},
-					Type:    "TXT",
-					Content: `{"controller":"cfgw.dev/controller","tunnel":"tunnel-in-test"}`,
-				},
-			},
+			wantUpdate: nil,
 			wantDelete: nil,
 			wantErr:    false,
 		},
@@ -726,4 +707,35 @@ func TestHostnameConflictErrorIsClassifiable(t *testing.T) {
 	assert.ErrorIs(t, err, ErrHostnameOwnedByAnotherTunnel)
 	assert.Contains(t, err.Error(), "shop.example.com")
 	assert.Contains(t, err.Error(), "api.example.com")
+}
+
+// A reconcile that changes nothing must send nothing: the Gateway reconciler
+// now runs on every route event, and an unconditional update would spend the
+// Cloudflare write quota on the steady state.
+func TestSyncDNSRecordSkipsUnchangedRecords(t *testing.T) {
+	ownContent, err := renderTXTContent("tunnel-a")
+	require.NoError(t, err)
+	target := tunnelDomain("a-id")
+
+	cnames := []cloudflare.DNSRecord{{
+		ID:      "cname-a",
+		Name:    "shop.example.com",
+		Type:    "CNAME",
+		Content: target,
+	}}
+	txts := []cloudflare.DNSRecord{{
+		ID:      "txt-a",
+		Name:    managedTXTRecordName("shop.example.com"),
+		Type:    "TXT",
+		Content: ownContent,
+	}}
+
+	creates, updates, deletes, conflicts, err := syncDNSRecord(logr.Discard(),
+		[]exposure.Exposure{{Hostname: "shop.example.com"}}, cnames, txts, "a-id", "tunnel-a")
+	require.NoError(t, err)
+
+	assert.Empty(t, creates)
+	assert.Empty(t, updates, "a record that already points at this tunnel must not be rewritten")
+	assert.Empty(t, deletes)
+	assert.Empty(t, conflicts)
 }

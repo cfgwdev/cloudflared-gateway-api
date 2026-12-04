@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 	"github.com/stretchr/testify/assert"
@@ -573,4 +574,33 @@ func TestGatewayClassConfigChangeReprogramsGateway(t *testing.T) {
 		deployment := getDeploymentOrNil(t, "default", gateway.ProxyName(gw))
 		return deployment != nil && deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 3
 	}, waitTimeout, waitInterval, "a GatewayClassConfig edit never reached the proxy")
+}
+
+// A hostname another tunnel already publishes is a per-hostname problem, not a
+// dead Gateway: the address record was written, so the Gateway must report
+// itself programmed and say so, instead of retrying forever with no address and
+// no explanation.
+func TestHostnameConflictDoesNotUnprogramGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	provisioner.failEnsureDNS = &cloudflarecontroller.HostnameConflictError{Hostnames: []string{"shop.example.com"}}
+	reconciler := newGatewayReconciler(provisioner)
+	events := &recordingEvents{}
+	reconciler.Recorder = events
+
+	createGatewayClassWithDomain(t, "test-dns-conflict", "test-dns-conflict-config", "example.com")
+	createGateway(t, "test-dns-conflict", "conflict-gw")
+
+	reconcileWith(t, reconciler, "conflict-gw")
+	reconcileWith(t, reconciler, "conflict-gw")
+
+	gw := getGateway(t, "conflict-gw")
+	programmed := findCondition(t, gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	assert.Equal(t, metav1.ConditionTrue, programmed.Status)
+	require.Len(t, gw.Status.Addresses, 1)
+	assert.Equal(t, "conflict-gw-default.example.com", gw.Status.Addresses[0].Value)
+
+	recorded := events.recorded()
+	require.NotEmpty(t, recorded, "the conflict was not reported as an event")
+	assert.Equal(t, "DNSConflict", recorded[0].reason)
+	assert.Contains(t, recorded[0].note, "shop.example.com")
 }

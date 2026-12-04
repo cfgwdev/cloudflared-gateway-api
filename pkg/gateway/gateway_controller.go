@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -52,6 +53,18 @@ type GatewayReconciler struct {
 	// from --cloudflared-deployment-config; Hash identifies its content.
 	CloudflaredCustomization     *controller.CloudflaredDeploymentConfig
 	CloudflaredCustomizationHash string
+
+	// Recorder publishes the problems a Gateway's status cannot express, such as
+	// a hostname another tunnel already publishes. It may be nil.
+	Recorder recorder.EventRecorder
+}
+
+// warn records an event, tolerating the reconcilers tests build without one.
+func (r *GatewayReconciler) warn(gw *gatewayv1.Gateway, reason string, message string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(gw, nil, corev1.EventTypeWarning, reason, "PublishHostnames", "%s", message)
 }
 
 // Reconcile claims the Gateway, provisions its data plane, and tears the remote
@@ -265,8 +278,8 @@ func CountAttachedRoutes(ctx context.Context, c client.Reader, gw *gatewayv1.Gat
 
 	for i := range routes.Items {
 		route := &routes.Items[i]
-		ref, ok := parentRefToGateway(route, gw)
-		if !ok || !routeAcceptedOn(route, ref) {
+		refs := parentRefsToGateway(route, gw)
+		if len(refs) == 0 {
 			continue
 		}
 
@@ -274,8 +287,21 @@ func CountAttachedRoutes(ctx context.Context, c client.Reader, gw *gatewayv1.Gat
 		if err != nil {
 			return nil, err
 		}
-		for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
-			counts[listener.Name]++
+
+		// Two parentRefs can select the same listener, so a route counts once
+		// per listener however many of its refs reach it.
+		counted := map[gatewayv1.SectionName]bool{}
+		for _, ref := range refs {
+			if !routeAcceptedOn(route, ref) {
+				continue
+			}
+			for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
+				if counted[listener.Name] {
+					continue
+				}
+				counted[listener.Name] = true
+				counts[listener.Name]++
+			}
 		}
 	}
 	return counts, nil
@@ -292,8 +318,11 @@ func readNamespace(ctx context.Context, c client.Reader, name string) (*corev1.N
 	return namespace, nil
 }
 
-// parentRefToGateway returns the route's parentRef that names gw.
-func parentRefToGateway(route *gatewayv1.HTTPRoute, gw *gatewayv1.Gateway) (*gatewayv1.ParentReference, bool) {
+// parentRefsToGateway returns every parentRef of the route that names gw. A
+// route may attach to more than one listener of the same Gateway through
+// separate refs, so all of them have to be honoured.
+func parentRefsToGateway(route *gatewayv1.HTTPRoute, gw *gatewayv1.Gateway) []*gatewayv1.ParentReference {
+	var refs []*gatewayv1.ParentReference
 	for i := range route.Spec.ParentRefs {
 		ref := &route.Spec.ParentRefs[i]
 		namespace := route.Namespace
@@ -301,10 +330,10 @@ func parentRefToGateway(route *gatewayv1.HTTPRoute, gw *gatewayv1.Gateway) (*gat
 			namespace = string(*ref.Namespace)
 		}
 		if namespace == gw.Namespace && string(ref.Name) == gw.Name {
-			return ref, true
+			refs = append(refs, ref)
 		}
 	}
-	return nil, false
+	return refs
 }
 
 // routeAcceptedOn reports whether the route's own status says it accepted the

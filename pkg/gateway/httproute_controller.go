@@ -302,6 +302,7 @@ func (r *HTTPRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingClass)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.routesInChangedNamespace)).
 		Watches(&gatewayv1beta1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingGrant)).
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingService)).
 		Complete(r)
 }
 
@@ -391,6 +392,49 @@ func (r *HTTPRouteReconciler) routesInChangedNamespace(ctx context.Context, obj 
 // routesReferencingGrant enqueues the routes that reference a backend in the
 // grant's namespace, so granting cross-namespace access resolves a reference that
 // was already reported as refused — without the route being edited.
+// routesReferencingService covers both directions of backend churn: a Service
+// created after the route (the order `kubectl apply -f dir/` produces) and one
+// deleted underneath it. Without this the route keeps reporting the last answer
+// until an unrelated event.
+func (r *HTTPRouteReconciler) routesReferencingService(ctx context.Context, obj client.Object) []reconcile.Request {
+	service, ok := obj.(*corev1.Service)
+	if !ok {
+		return nil
+	}
+
+	routes := &gatewayv1.HTTPRouteList{}
+	if err := r.List(ctx, routes); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list HTTPRoutes for Service change", "service", service.Name)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range routes.Items {
+		route := &routes.Items[i]
+		if !routeReferencesService(route, service.Namespace, service.Name) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+	}
+	return requests
+}
+
+func routeReferencesService(route *gatewayv1.HTTPRoute, namespace string, name string) bool {
+	for _, rule := range route.Spec.Rules {
+		for i := range rule.BackendRefs {
+			backend := &rule.BackendRefs[i].BackendObjectReference
+			backendNamespace := route.Namespace
+			if backend.Namespace != nil {
+				backendNamespace = string(*backend.Namespace)
+			}
+			if backendNamespace == namespace && string(backend.Name) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *HTTPRouteReconciler) routesReferencingGrant(ctx context.Context, obj client.Object) []reconcile.Request {
 	grant, ok := obj.(*gatewayv1beta1.ReferenceGrant)
 	if !ok {

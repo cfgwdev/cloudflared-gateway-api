@@ -124,11 +124,13 @@ func syncDNSRecord(
 					"existing-content", oldCNAME.Content,
 				)
 			}
-			toUpdate = append(toUpdate, DNSOperationUpdate{
-				OldRecord: oldCNAME,
-				Type:      "CNAME",
-				Content:   tunnelDomain(tunnelId),
-			})
+			if oldCNAME.Content != tunnelDomain(tunnelId) {
+				toUpdate = append(toUpdate, DNSOperationUpdate{
+					OldRecord: oldCNAME,
+					Type:      "CNAME",
+					Content:   tunnelDomain(tunnelId),
+				})
+			}
 		} else {
 			toCreate = append(toCreate, DNSOperationCreate{
 				Hostname: item.Hostname,
@@ -140,11 +142,13 @@ func syncDNSRecord(
 		// Handle TXT record
 		containsTXT, oldTXT := dnsRecordsContainsHostname(existedTXTRecords, txtRecordName)
 		if containsTXT {
-			toUpdate = append(toUpdate, DNSOperationUpdate{
-				OldRecord: oldTXT,
-				Type:      "TXT",
-				Content:   expectedTXTContent,
-			})
+			if oldTXT.Content != expectedTXTContent {
+				toUpdate = append(toUpdate, DNSOperationUpdate{
+					OldRecord: oldTXT,
+					Type:      "TXT",
+					Content:   expectedTXTContent,
+				})
+			}
 		} else {
 			toCreate = append(toCreate, DNSOperationCreate{
 				Hostname: txtRecordName,
@@ -309,3 +313,8 @@ func (e *HostnameConflictError) Unwrap() error { return ErrHostnameOwnedByAnothe
 
 // ErrHostnameOwnedByAnotherTunnel is the sentinel behind HostnameConflictError.
 var ErrHostnameOwnedByAnotherTunnel = errors.New("hostname owned by another tunnel")
+
+// ErrHostnameOutsideManagedZones marks a hostname the account's zones cannot
+// publish. Like an ownership conflict it is a per-hostname problem, not a
+// failure of the object that asked for it.
+var ErrHostnameOutsideManagedZones = errors.New("hostname is outside the zones this account manages")

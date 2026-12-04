@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"sort"
+	"strings"
 
 	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
@@ -178,7 +179,13 @@ func orphanHostnames(managed map[string]string, live []string) []string {
 	}
 
 	var orphans []string
-	for hostname := range managed {
+	for hostname, tunnelName := range managed {
+		// A record whose tunnel name does not carry this installation's tag was
+		// written by another installation on the same account, so it is not ours
+		// to delete even when this cluster serves no such hostname.
+		if !strings.HasPrefix(tunnelName, TunnelNamePrefix()) {
+			continue
+		}
 		if !liveSet[hostname] {
 			orphans = append(orphans, hostname)
 		}

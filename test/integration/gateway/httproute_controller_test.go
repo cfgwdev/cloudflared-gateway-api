@@ -521,3 +521,116 @@ func TestTeardownRemovesRouteHostnames(t *testing.T) {
 	assert.Contains(t, provisioner.removedHostnames(), "helped.example.com",
 		"a route hostname the Gateway published must be removed with it")
 }
+
+// One route may attach to two listeners of the same Gateway through two
+// parentRefs. Both are counted and both hostnames are published; keying the
+// decision off the first matching parentRef would serve one and report neither.
+func TestRouteWithTwoParentRefsServesBothListeners(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	createGatewayClassWithDomain(t, "test-multi-ref", "test-multi-ref-config", "example.com")
+
+	gw := createGateway(t, "test-multi-ref", "multi-gw")
+	gw.Spec.Listeners[0].Hostname = ptr.To(gatewayv1.Hostname("alpha.example.com"))
+	gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+		Name:     gatewayv1.SectionName("beta"),
+		Protocol: gatewayv1.HTTPProtocolType,
+		Port:     81,
+		Hostname: ptr.To(gatewayv1.Hostname("beta.example.com")),
+	})
+	require.NoError(t, k8sClient.Update(testCtx, gw), "add the second listener")
+
+	createBackendService(t, "default", "app")
+	route := createRoute(t, "default", "multi", types.NamespacedName{Namespace: "default", Name: "multi-gw"})
+	route.Spec.ParentRefs = []gatewayv1.ParentReference{
+		{Name: "multi-gw", SectionName: ptr.To(gatewayv1.SectionName("http"))},
+		{Name: "multi-gw", SectionName: ptr.To(gatewayv1.SectionName("beta"))},
+	}
+	require.NoError(t, k8sClient.Update(testCtx, route), "attach the route to both listeners")
+
+	reconcileRoute(t, "default", "multi")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "multi-gw")
+	reconcileWith(t, reconciler, "multi-gw")
+
+	updated := getGateway(t, "multi-gw")
+	assert.EqualValues(t, 1, listenerStatusOf(t, updated, "http").AttachedRoutes)
+	assert.EqualValues(t, 1, listenerStatusOf(t, updated, "beta").AttachedRoutes)
+	assert.Contains(t, provisioner.lastWrite(), "alpha.example.com")
+	assert.Contains(t, provisioner.lastWrite(), "beta.example.com")
+}
+
+// `kubectl apply -f dir/` applies httproute.yaml before service.yaml, and
+// deleting a Service must also be noticed. Both directions need the Service
+// itself to enqueue the routes that point at it.
+func TestServiceWatchResolvesAndInvertsRoute(t *testing.T) {
+	startTestManager(t, (&gateway.HTTPRouteReconciler{Client: k8sClient}).SetupWithManager)
+
+	createGatewayClass(t, "test-service-watch", gateway.ControllerName, nil)
+	createGateway(t, "test-service-watch", "svc-gw")
+
+	route := createRoute(t, "default", "awaiting-service", types.NamespacedName{Name: "svc-gw"})
+	pointBackendAt(t, route, "default", "late")
+
+	require.Eventually(t, func() bool {
+		reason, _ := ourResolvedRefs(t, "default", "awaiting-service")
+		return reason == string(gatewayv1.RouteReasonBackendNotFound)
+	}, waitTimeout, waitInterval, "the route never reported its missing backend")
+
+	createBackendService(t, "default", "late")
+
+	require.Eventually(t, func() bool {
+		_, resolved := ourResolvedRefs(t, "default", "awaiting-service")
+		return resolved
+	}, waitTimeout, waitInterval, "creating the Service never re-reconciled the route")
+
+	require.NoError(t, k8sClient.Delete(testCtx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "late"},
+	}))
+
+	require.Eventually(t, func() bool {
+		reason, _ := ourResolvedRefs(t, "default", "awaiting-service")
+		return reason == string(gatewayv1.RouteReasonBackendNotFound)
+	}, waitTimeout, waitInterval, "deleting the Service never re-reconciled the route")
+}
+
+// A route the listener refuses must not reach DNS, even though it resolves its
+// backends: publishing its hostname would point traffic at a Gateway that never
+// accepted it.
+func TestNotAllowedRouteGetsNoDNS(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-gated", "test-dns-gated-config", "example.com")
+	createGateway(t, "test-dns-gated", "gated-gw")
+	createNamespace(t, "dns-gated-tenant", nil)
+	createBackendService(t, "dns-gated-tenant", "app")
+
+	createRoute(t, "dns-gated-tenant", "foreign", types.NamespacedName{Namespace: "default", Name: "gated-gw"}, "shop.example.com")
+	reconcileRoute(t, "dns-gated-tenant", "foreign")
+
+	reconcileWith(t, reconciler, "gated-gw")
+	reconcileWith(t, reconciler, "gated-gw")
+
+	assert.Contains(t, provisioner.lastWrite(), "gated-gw-default.example.com")
+	assert.NotContains(t, provisioner.lastWrite(), "shop.example.com")
+}
+
+// DNS never runs ahead of the status the operator reads: a route whose parent
+// status has not been written yet is not served, so a Gateway reconcile in that
+// window must not publish its hostname.
+func TestUnreconciledRouteGetsNoDNS(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-unreconciled", "test-dns-unreconciled-config", "example.com")
+	createGateway(t, "test-dns-unreconciled", "eager-gw")
+	createBackendService(t, "default", "app")
+	createRoute(t, "default", "no-status-yet", types.NamespacedName{Name: "eager-gw"}, "shop.example.com")
+
+	reconcileWith(t, reconciler, "eager-gw")
+	reconcileWith(t, reconciler, "eager-gw")
+
+	assert.Contains(t, provisioner.lastWrite(), "eager-gw-default.example.com")
+	assert.NotContains(t, provisioner.lastWrite(), "shop.example.com")
+}

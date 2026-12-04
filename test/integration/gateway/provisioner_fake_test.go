@@ -2,9 +2,11 @@ package gateway_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // recordingProvisioner records what the reconciler asked Cloudflare to do and
@@ -22,6 +24,7 @@ type recordingProvisioner struct {
 	removed    []string
 
 	failDeleteTunnel   error
+	failEnsureDNS      error
 	tunnelIDs          map[string]string
 	tunnelList         []gateway.TunnelRef
 	sweptHostnames     []string
@@ -76,15 +79,6 @@ func (p *recordingProvisioner) SetCatchAll(_ context.Context, _ gateway.TunnelRe
 	return nil
 }
 
-func (p *recordingProvisioner) EnsureDNS(_ context.Context, _ gateway.TunnelRef, hostnames []string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.written = append(p.written, hostnames...)
-	p.lastEnsure = append([]string(nil), hostnames...)
-	return nil
-}
-
 func (p *recordingProvisioner) DeleteDNS(_ context.Context, _ gateway.TunnelRef, hostnames []string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -98,6 +92,18 @@ func (p *recordingProvisioner) CleanupTunnelConnections(_ context.Context, tunne
 	defer p.mu.Unlock()
 
 	p.cleanedConnections = append(p.cleanedConnections, tunnel.Name)
+	return nil
+}
+
+func (p *recordingProvisioner) EnsureDNS(_ context.Context, _ gateway.TunnelRef, hostnames []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.lastEnsure = append([]string(nil), hostnames...)
+	if p.failEnsureDNS != nil {
+		return p.failEnsureDNS
+	}
+	p.written = append(p.written, hostnames...)
 	return nil
 }
 
@@ -158,4 +164,38 @@ func (p *recordingProvisioner) catchAllTargets() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.catchAlls...)
+}
+
+// recordingEvents keeps the events a reconcile emitted, so a problem the status
+// cannot express is still assertable.
+type recordingEvents struct {
+	mu     sync.Mutex
+	events []recordedEvent
+}
+
+type recordedEvent struct {
+	eventType string
+	reason    string
+	note      string
+}
+
+func (e *recordingEvents) Eventf(
+	_ runtime.Object, _ runtime.Object, eventType string, reason string, _ string, note string, args ...interface{},
+) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.events = append(e.events, recordedEvent{eventType: eventType, reason: reason, note: fmt.Sprintf(note, args...)})
+}
+
+func (e *recordingEvents) AnnotatedEventf(
+	_ runtime.Object, _ runtime.Object, _ map[string]string, eventType string, reason string, _ string, note string, args ...interface{},
+) {
+	e.Eventf(nil, nil, eventType, reason, "", note, args...)
+}
+
+func (e *recordingEvents) recorded() []recordedEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]recordedEvent(nil), e.events...)
 }

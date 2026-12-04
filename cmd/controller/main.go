@@ -204,6 +204,7 @@ func main() {
 				CloudflaredReplicas:          options.cloudflaredReplicaCount,
 				CloudflaredCustomization:     customization,
 				CloudflaredCustomizationHash: customizationHash,
+				Recorder:                     mgr.GetEventRecorder("gateway-controller"),
 			}).SetupWithManager(mgr); err != nil {
 				logger.Error(err, "unable to set up gateway controller")
 				os.Exit(1)

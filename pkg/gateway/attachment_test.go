@@ -166,3 +166,42 @@ func TestAttachedListenersRequiresNamespacePermission(t *testing.T) {
 	assert.Empty(t, gateway.AttachedListeners(gw, testRoute("tenant-a", "edge.example.com"), namespaceWithLabels("tenant-a", nil), nil))
 	assert.Len(t, gateway.AttachedListeners(gw, testRoute("infra", "edge.example.com"), namespaceWithLabels("infra", nil), nil), 1)
 }
+
+// A wildcard listener and a route that declares the same wildcard cover exactly
+// the same names. Translating an Ingress `host: "*.example.com"` to an HTTPRoute
+// produces this pair, so rejecting it would break the migration path.
+func TestIdenticalWildcardsIntersect(t *testing.T) {
+	gw := testGateway(httpListener("http", ptr.To("*.example.com"), nil))
+	route := testRoute("infra", "*.example.com")
+
+	names, ok := gateway.IntersectingHostnames(gw.Spec.Listeners[0], route)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"*.example.com"}, names)
+	assert.Len(t, gateway.AttachedListeners(gw, route, namespaceWithLabels("infra", nil), nil), 1)
+}
+
+// A route wildcard nested under the listener wildcard still narrows.
+func TestNestedWildcardsIntersectOnTheNarrower(t *testing.T) {
+	gw := testGateway(httpListener("http", ptr.To("*.example.com"), nil))
+	route := testRoute("infra", "*.shop.example.com")
+
+	names, ok := gateway.IntersectingHostnames(gw.Spec.Listeners[0], route)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"*.shop.example.com"}, names)
+}
+
+// A listener this controller cannot serve must not accept routes: otherwise the
+// Gateway reports the listener unsupported while its route reports Accepted, its
+// attachedRoutes count is non-zero and its hostname reaches DNS.
+func TestRouteDoesNotAttachToRejectedListener(t *testing.T) {
+	passthrough := gatewayv1.Listener{
+		Name:     gatewayv1.SectionName("tls"),
+		Protocol: gatewayv1.TLSProtocolType,
+		Port:     443,
+		TLS:      &gatewayv1.GatewayTLSConfig{Mode: ptr.To(gatewayv1.TLSModePassthrough)},
+	}
+	gw := testGateway(passthrough)
+	route := testRoute("infra")
+
+	assert.Empty(t, gateway.AttachedListeners(gw, route, namespaceWithLabels("infra", nil), nil))
+}
