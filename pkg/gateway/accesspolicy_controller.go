@@ -157,17 +157,20 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	logger.V(1).Info("access policy programmed", "namespace", policy.Namespace, "name", policy.Name, "hostnames", owned)
 	return ctrl.Result{}, r.setStatus(ctx, policy,
-		accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+		accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, acceptedMessage(ctx, r.Client, policy)),
 		accessCondition(policy, "Programmed", metav1.ConditionTrue, AccessReasonProgrammed, "access applications programmed"),
 	)
 }
 
-// teardown removes the Access applications this policy owns and may have
+// teardown removes the Access applications this policy owned and may have
 // provisioned. The candidate set is the union of the hostnames its targets
-// currently serve and the hostnames they declare, because a route whose status
-// has gone is still one this policy may have provisioned. Teardown is
-// policy-scoped: a candidate hostname another live AccessPolicy precedes this one
-// on is skipped, so deleting a Conflicted policy never deletes its owner's app.
+// currently serve and the hostnames they declare, because a route whose status has
+// gone is still one this policy may have provisioned. A candidate another live,
+// valid AccessPolicy claims is skipped regardless of ownership order: the app is
+// never assumed to belong to the leaver, and the survivor's EnsureAccessApp
+// updates it in place, so there is no delete-then-recreate gap. Both callers
+// reach teardown only for a policy claimantIndex already excludes — terminating or
+// failing HasRule — so any claimant entry is that other policy.
 func (r *AccessPolicyReconciler) teardown(ctx context.Context, policy *cfgwv1.AccessPolicy) error {
 	candidates, err := deletionHostnames(ctx, r.Client, policy)
 	if err != nil {
@@ -182,7 +185,7 @@ func (r *AccessPolicyReconciler) teardown(ctx context.Context, policy *cfgwv1.Ac
 	}
 
 	for _, hostname := range candidates {
-		if owner, claimed := claimants[hostname]; claimed && owner.precedes(policy) {
+		if _, claimed := claimants[hostname]; claimed {
 			continue
 		}
 		if err := r.Provisioner.DeleteAccessApp(ctx, hostname); err != nil {
@@ -293,6 +296,41 @@ func resolvableRoutes(ctx context.Context, c client.Client, policy *cfgwv1.Acces
 		routes = append(routes, route)
 	}
 	return routes, nil
+}
+
+// acceptedMessage names the targetRefs that did not resolve alongside the
+// accepted-but-programmed status, so a dangling target is visible in the policy
+// status. It never affects ownership: a ref that does not resolve contributes no
+// claim either way.
+func acceptedMessage(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) string {
+	unresolved, err := unresolvedTargets(ctx, c, policy)
+	if err != nil || len(unresolved) == 0 {
+		return "policy accepted"
+	}
+	return "policy accepted; targetRefs not found: " + strings.Join(unresolved, ", ")
+}
+
+// unresolvedTargets returns the names of the targetRefs that name no HTTPRoute in
+// the policy's namespace, sorted. A ref read failure is swallowed here: the
+// message is advisory, not a status the caller acts on.
+func unresolvedTargets(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]string, error) {
+	var unresolved []string
+	for _, ref := range policy.Spec.TargetRefs {
+		if string(ref.Kind) != "HTTPRoute" || string(ref.Group) != gatewayv1.GroupVersion.Group {
+			unresolved = append(unresolved, string(ref.Name))
+			continue
+		}
+		route := &gatewayv1.HTTPRoute{}
+		err := c.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: string(ref.Name)}, route)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				unresolved = append(unresolved, string(ref.Name))
+				continue
+			}
+			return nil, err
+		}
+	}
+	return sortedUnique(unresolved), nil
 }
 
 // claimedHostnames splits hostnames into the ones policy owns and the ones an
