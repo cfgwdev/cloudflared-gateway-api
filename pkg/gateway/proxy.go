@@ -6,6 +6,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -15,6 +16,15 @@ import (
 // proxyPort is the port the per-Gateway proxy listens on, and the port the
 // tunnel's catch-all points at.
 const proxyPort = 8080
+
+// adminPort serves the proxy's probes and metrics. Readiness lives here rather
+// than on proxyPort because proxyPort answers traffic, not health.
+const adminPort = 8081
+
+// ProxyClusterRoleName is the static ClusterRole a per-Gateway RoleBinding points
+// at. It grants exactly the read the proxy needs on its own RouteTable, so the
+// chart's controller permissions are never handed to a pod serving traffic.
+const ProxyClusterRoleName = "cfgw-proxy"
 
 // ConnectorLabels identify the cloudflared connector of gw.
 func ConnectorLabels(gw *gatewayv1.Gateway) map[string]string {
@@ -33,9 +43,9 @@ func withRole(labels map[string]string, role string) map[string]string {
 	return labels
 }
 
-// ProxyDeployment is the skeleton data plane of gw: the container is the proxy
-// image, and its routing table arrives in a later plan. It is owned by the
-// Gateway so garbage collection removes it with the Gateway.
+// ProxyDeployment runs the data-plane proxy of gw, told which RouteTable to
+// serve. It is owned by the Gateway so garbage collection removes it with the
+// Gateway.
 func ProxyDeployment(gw *gatewayv1.Gateway, image string, replicas int32) *appsv1.Deployment {
 	labels := ProxyLabels(gw)
 
@@ -52,29 +62,86 @@ func ProxyDeployment(gw *gatewayv1.Gateway, image string, replicas int32) *appsv
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
+					ServiceAccountName: ProxyName(gw),
 					Containers: []corev1.Container{{
 						Name:            "proxy",
 						Image:           image,
 						ImagePullPolicy: corev1.PullIfNotPresent,
-						Ports: []corev1.ContainerPort{{
-							Name:          "http",
-							ContainerPort: proxyPort,
-							Protocol:      corev1.ProtocolTCP,
-						}},
+						Args: []string{
+							"--route-table-namespace=" + gw.Namespace,
+							"--route-table-name=" + RouteTableName(gw),
+						},
+						Ports: []corev1.ContainerPort{
+							{
+								Name:          "http",
+								ContainerPort: proxyPort,
+								Protocol:      corev1.ProtocolTCP,
+							},
+							{
+								Name:          "admin",
+								ContainerPort: adminPort,
+								Protocol:      corev1.ProtocolTCP,
+							},
+						},
+						// Readiness waits for a loaded table: a proxy that is up but
+						// has nothing to serve answers 404 for every request, and
+						// routing traffic to it is worse than not routing at all.
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{
-								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromString("http")},
+								HTTPGet: &corev1.HTTPGetAction{
+									Path: "/readyz",
+									Port: intstr.FromString("admin"),
+								},
 							},
 						},
 						LivenessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{
-								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromString("http")},
+								HTTPGet: &corev1.HTTPGetAction{
+									Path: "/healthz",
+									Port: intstr.FromString("admin"),
+								},
 							},
 						},
 					}},
 				},
 			},
 		},
+	}
+}
+
+// ProxyServiceAccount is the identity the proxy pod runs as. It is per Gateway
+// because the RoleBinding that grants it is namespaced.
+func ProxyServiceAccount(gw *gatewayv1.Gateway) *corev1.ServiceAccount {
+	return &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            ProxyName(gw),
+			Namespace:       gw.Namespace,
+			Labels:          ProxyLabels(gw),
+			OwnerReferences: []metav1.OwnerReference{*gatewayOwnerReference(gw)},
+		},
+	}
+}
+
+// ProxyRoleBinding binds the proxy identity to the static ClusterRole that lets
+// it read its own RouteTable. It is namespaced, so it lives beside the Gateway.
+func ProxyRoleBinding(gw *gatewayv1.Gateway) *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            ProxyName(gw),
+			Namespace:       gw.Namespace,
+			Labels:          ProxyLabels(gw),
+			OwnerReferences: []metav1.OwnerReference{*gatewayOwnerReference(gw)},
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     ProxyClusterRoleName,
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      "ServiceAccount",
+			Name:      ProxyName(gw),
+			Namespace: gw.Namespace,
+		}},
 	}
 }
 

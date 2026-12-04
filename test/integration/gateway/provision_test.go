@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -650,4 +651,27 @@ func getRouteTable(t *testing.T, namespace string, name string) *cfgwv1.RouteTab
 	table := &cfgwv1.RouteTable{}
 	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, table), "get RouteTable %q", name)
 	return table
+}
+
+// The proxy pod cannot read its RouteTable without an identity and a binding, and
+// both must be owned by the Gateway so they disappear with it.
+func TestProvisionCreatesProxyIdentity(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	createGatewayClassWithDomain(t, "test-proxy-identity", "test-proxy-identity-config", "example.com")
+	gw := createGateway(t, "test-proxy-identity", "identity")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "identity")
+	reconcileWith(t, reconciler, "identity")
+
+	account := &corev1.ServiceAccount{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.ProxyName(gw)}, account))
+	assertOwnedByGateway(t, account, gw)
+
+	binding := &rbacv1.RoleBinding{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.ProxyName(gw)}, binding))
+	assertOwnedByGateway(t, binding, gw)
+	assert.Equal(t, gateway.ProxyClusterRoleName, binding.RoleRef.Name)
+	require.Len(t, binding.Subjects, 1)
+	assert.Equal(t, gateway.ProxyName(gw), binding.Subjects[0].Name)
 }

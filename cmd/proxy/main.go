@@ -164,7 +164,7 @@ func adminHandler(store *dataplane.Store, logger *slog.Logger) http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !store.Loaded() {
+		if !store.Applied() {
 			http.Error(w, "no route table applied yet", http.StatusServiceUnavailable)
 			return
 		}

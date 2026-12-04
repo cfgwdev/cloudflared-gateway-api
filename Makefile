@@ -1,3 +1,4 @@
+PROXY_IMAGE ?= ghcr.io/cfgwdev/cfgw-proxy:dev
 E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
 ENVTEST_K8S_VERSION ?= 1.37.0
 
@@ -25,6 +26,10 @@ integration-test: setup-envtest
 	set -e; \
 	envtest_assets="$$(setup-envtest use $(ENVTEST_K8S_VERSION) -p path)"; \
 	KUBEBUILDER_ASSETS="$$envtest_assets" CGO_ENABLED=1 go test -race -v -coverpkg=./... -coverprofile ./test/integration/cover.out ./test/integration/...
+
+.PHONY: proxy-image
+proxy-image:
+	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build -t $(PROXY_IMAGE) -f ./build/proxy/Dockerfile .
 
 .PHONY: e2e-image
 e2e-image:

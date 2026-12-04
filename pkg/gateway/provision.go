@@ -12,6 +12,7 @@ import (
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -365,10 +366,46 @@ func (r *GatewayReconciler) ensureProxy(ctx context.Context, gw *gatewayv1.Gatew
 	if err := r.ensureDeployment(ctx, ProxyDeployment(gw, image, replicas)); err != nil {
 		return errors.Wrap(err, "reconcile proxy deployment")
 	}
+	if err := r.ensureServiceAccount(ctx, ProxyServiceAccount(gw)); err != nil {
+		return errors.Wrap(err, "reconcile proxy service account")
+	}
+	if err := r.ensureRoleBinding(ctx, ProxyRoleBinding(gw)); err != nil {
+		return errors.Wrap(err, "reconcile proxy role binding")
+	}
 	if err := r.ensureService(ctx, ProxyService(gw)); err != nil {
 		return errors.Wrap(err, "reconcile proxy service")
 	}
 	return nil
+}
+
+func (r *GatewayReconciler) ensureServiceAccount(ctx context.Context, desired *corev1.ServiceAccount) error {
+	current := &corev1.ServiceAccount{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *GatewayReconciler) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBinding) error {
+	current := &rbacv1.RoleBinding{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, desired)
+	}
+	if err != nil {
+		return err
+	}
+	// RoleRef is immutable, so a changed reference means the object has to be
+	// recreated; only the subject list is mutable.
+	if equality.Semantic.DeepEqual(current.Subjects, desired.Subjects) {
+		return nil
+	}
+	current.Subjects = desired.Subjects
+	return r.Update(ctx, current)
 }
 
 func (r *GatewayReconciler) connectorConfig(gw *gatewayv1.Gateway) controller.CloudflaredConfig {

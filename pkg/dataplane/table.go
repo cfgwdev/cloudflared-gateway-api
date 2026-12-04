@@ -224,7 +224,8 @@ func compileValues(kind string, values []cfgwv1.CompiledMatchValue) ([]valueMatc
 // Store holds the current table behind an atomic pointer, so a route update swaps
 // it without blocking or dropping a request that is already in flight.
 type Store struct {
-	table atomic.Pointer[Table]
+	table   atomic.Pointer[Table]
+	applied atomic.Bool
 }
 
 // NewStore returns a store that serves nothing until the first Swap.
@@ -248,7 +249,15 @@ func (s *Store) Swap(spec *cfgwv1.RouteTableSpec) error {
 		return err
 	}
 	s.table.Store(table)
+	s.applied.Store(spec != nil)
 	return nil
+}
+
+// Applied reports whether a table has been published by the informer. It differs
+// from Loaded for a Gateway with no attached routes, which is ready to serve 404
+// and must not be reported unready.
+func (s *Store) Applied() bool {
+	return s.applied.Load()
 }
 
 // Loaded reports whether a table with at least one rule has been published, which

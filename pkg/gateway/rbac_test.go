@@ -89,6 +89,42 @@ func TestShippedRBACAllowsRouteTableWrites(t *testing.T) {
 	}
 }
 
+// The controller creates a ServiceAccount and a RoleBinding per Gateway for its
+// proxy, so it needs write verbs on both; a read-only grant leaves the proxy pod
+// with no identity and the Deployment never becomes Ready.
+func TestShippedRBACAllowsProxyIdentityWrites(t *testing.T) {
+	for _, path := range []string{
+		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../hack/dev/deployment.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			for _, verb := range []string{"get", "list", "watch", "create", "update", "patch", "delete"} {
+				assert.Contains(t, verbsOf(t, string(body), "serviceaccounts"), verb, "the serviceaccounts rule must grant %q", verb)
+				assert.Contains(t, verbsOf(t, string(body), "rolebindings"), verb, "the rolebindings rule must grant %q", verb)
+			}
+		})
+	}
+}
+
+// The proxy runs as its own ServiceAccount, so the read grant it needs must live
+// in a dedicated ClusterRole rather than in the controller's role.
+func TestChartShipsProxyClusterRole(t *testing.T) {
+	body, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/proxy-clusterrole.yaml")
+	require.NoError(t, err, "the proxy ClusterRole the RoleBindings point at must ship with the chart")
+
+	assert.Contains(t, string(body), "name: cfgw-proxy", "the RoleBindings reference this name")
+	verbs := verbsOf(t, string(body), "routetables")
+	for _, verb := range []string{"get", "list", "watch"} {
+		assert.Contains(t, verbs, verb)
+	}
+	for _, verb := range []string{"create", "update", "patch", "delete", "*"} {
+		assert.NotContains(t, verbs, verb, "the proxy may only read the table it serves")
+	}
+}
+
 // verbsOf returns the verbs granted on resource by the rule that names it. The
 // files are Helm templates, so they are scanned rather than parsed.
 func verbsOf(t *testing.T, body string, resource string) map[string]bool {

@@ -175,3 +175,19 @@ func TestMethodMatch(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "http://fallback", matched.Backends[0].Target, "a POST falls through to the rule without a method match")
 }
+
+// Readiness means "the informer has told me what to serve", not "the table has
+// rules": a Gateway with no attached routes has an empty table, and answering
+// 404 is the correct behaviour for it. Reporting NotReady would make every
+// freshly created Gateway look broken.
+func TestAppliedFollowsTheInformerNotTheRuleCount(t *testing.T) {
+	store := NewStore()
+	assert.False(t, store.Applied(), "nothing has been published yet")
+
+	require.NoError(t, store.Swap(&cfgwv1.RouteTableSpec{}))
+	assert.True(t, store.Applied())
+	assert.False(t, store.Loaded(), "an empty table still has no rules to serve")
+
+	require.NoError(t, store.Swap(nil))
+	assert.False(t, store.Applied(), "a deleted table means fail closed")
+}
