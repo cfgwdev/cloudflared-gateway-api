@@ -1,0 +1,96 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo2
+  namespace: demo
+  labels: { app: echo2 }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: echo2 }
+  template:
+    metadata:
+      labels: { app: echo2 }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=hello from echo2"]
+          ports:
+            - { name: http, containerPort: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo2
+  namespace: demo
+spec:
+  selector: { app: echo2 }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: httpbin
+  namespace: demo
+  labels: { app: httpbin }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: httpbin }
+  template:
+    metadata:
+      labels: { app: httpbin }
+    spec:
+      containers:
+        - name: httpbin
+          image: mccutchen/go-httpbin:v2.15.0
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /get, port: http }
+            initialDelaySeconds: 2
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: httpbin
+  namespace: demo
+spec:
+  selector: { app: httpbin }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-catch
+  namespace: demo
+  labels: { app: echo-catch }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: echo-catch }
+  template:
+    metadata:
+      labels: { app: echo-catch }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=hello from catchall"]
+          ports:
+            - { name: http, containerPort: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-catch
+  namespace: demo
+spec:
+  selector: { app: echo-catch }
+  ports:
+    - { name: http, port: 80, targetPort: http }

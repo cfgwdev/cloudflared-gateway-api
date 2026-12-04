@@ -1,0 +1,74 @@
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: redir
+  namespace: demo
+spec:
+  parentRefs: [{ name: edge }]
+  hostnames: [redir.0xk3m.dev]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            hostname: echo.0xk3m.dev
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /perm
+            statusCode: 301
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: hdr
+  namespace: demo
+spec:
+  parentRefs: [{ name: edge }]
+  hostnames: [hdr.0xk3m.dev]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set: [{ name: x-set, value: set-value }]
+            add: [{ name: x-add, value: added-value }]
+            remove: [x-remove]
+      backendRefs: [{ name: httpbin, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: rw
+  namespace: demo
+spec:
+  parentRefs: [{ name: edge }]
+  hostnames: [rw.0xk3m.dev]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /api } }]
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs: [{ name: httpbin, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: weighted
+  namespace: demo
+spec:
+  parentRefs: [{ name: edge }]
+  hostnames: [w.0xk3m.dev]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      backendRefs:
+        - name: echo
+          port: 80
+          weight: 3
+        - name: echo2
+          port: 80
+          weight: 1
