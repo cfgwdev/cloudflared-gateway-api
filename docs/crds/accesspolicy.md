@@ -65,12 +65,17 @@ To relax a knob on an existing hostname, set it explicitly or start over:
 - `cors: {}` sends an empty cross-origin object rather than omitting the field, so
   it is the one in-place way to drop the origins a previous spec allowed. Confirm
   the result in the dashboard.
-- `allowedIdPs`, `approvalGroups` and the three plain-value strings lose an empty
-  value on the way out — the encoder drops an empty list, and `""` is omitted
-  exactly like an unset field — so setting one to `[]` or `""` does not reach
-  Cloudflare and the previous value stays. Delete the AccessPolicy (teardown
-  removes the application) and apply it again to get a new application carrying
-  only the knobs the spec now sets.
+- `allowedIdPs` and the three plain-value strings lose an empty value on the way
+  out — the encoder drops an empty list, and `""` is omitted exactly like an unset
+  field — so setting one to `[]` or `""` does not reach Cloudflare and the previous
+  value stays. Delete the AccessPolicy (teardown removes the application) and apply
+  it again to get a new application carrying only the knobs the spec now sets.
+
+Policy-level knobs do converge, because policies are replaced rather than updated:
+every reconcile deletes the policies this spec owns and creates the new set from the
+spec, so `isolationRequired`, `purposeJustificationRequired`,
+`purposeJustificationPrompt`, `approvalRequired` and `approvalGroups` are gone from
+the new policies as soon as you remove them from the spec — no teardown needed.
 
 ### AccessCORS
 

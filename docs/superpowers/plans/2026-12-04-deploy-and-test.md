@@ -537,16 +537,18 @@ the application already holds. Editing a spec to drop `cors`, or to drop
 `allowedIdPs`, leaves the previous cross-origin policy or IdP list in place — an
 absent field is not a request to reset it. Booleans can be relaxed in place by
 setting them to `false`, and `cors: {}` sends an empty cross-origin object instead
-of omitting the field; `allowedIdPs` and `approvalGroups` are dropped when empty,
-so they cannot be cleared in place at all. For those, delete the AccessPolicy —
-teardown removes the application — and apply it again so a new application is
-created with only the knobs the spec now sets.
+of omitting the field; `allowedIdPs` and the deny-page strings are dropped when
+empty, so they cannot be cleared in place at all. For those, delete the
+AccessPolicy — teardown removes the application — and apply it again so a new
+application is created with only the knobs the spec now sets.
 
 **Policy-level knobs go on every policy, `deny` rules included.** `isolationRequired`,
 `purposeJustificationRequired`, `purposeJustificationPrompt`, `approvalRequired` and
 `approvalGroups` are properties of the Access policy, not of one rule, so the
 builder sets them on every policy the spec generates — a `Deny` policy carries them
-too. Whether Cloudflare accepts, for instance, `approval_required` on a `deny`
+too. They also converge: policies are replaced on every reconcile rather than
+updated, so removing one from the spec clears it from the new policies without any
+teardown. Whether Cloudflare accepts, for instance, `approval_required` on a `deny`
 policy is not visible from here; a spec that mixes a `deny` rule with one of those
 knobs may fail the whole policy rewrite. If you need both, keep the denying rule in
 a separate AccessPolicy.
