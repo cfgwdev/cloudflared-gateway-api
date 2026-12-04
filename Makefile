@@ -51,13 +51,19 @@ e2e: e2e-image
 setup-envtest:
 	bash ./hack/install-setup-envtest.sh
 
+# controller-gen v0.20+ rejects the alias types gateway-api v1alpha2 builds its
+# policy target references from (kubernetes-sigs/controller-tools#1535), so the
+# CRD generator fails as soon as a type references them. v0.19.0 emits identical
+# deepcopy and manifest output, so pin it instead of tracking latest.
+CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.19.0
+
 # Regenerate deepcopy code and the CRD, then publish the CRD to the Helm chart.
 # Helm installs crds/ before the templates and never upgrades it, so this copy
 # is what installs the GatewayClassConfig kind for a chart user.
 .PHONY: manifests
 manifests:
-	controller-gen object paths=./apis/...
-	controller-gen crd paths=./apis/... output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) object paths=./apis/...
+	$(CONTROLLER_GEN) crd paths=./apis/... output:crd:artifacts:config=config/crd/bases
 	@for crd in config/crd/bases/*.yaml; do \
 	  { echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
 	    echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
