@@ -39,7 +39,7 @@ func TestOrphanTunnelsIsDeterministic(t *testing.T) {
 }
 
 func TestOrphanTunnelsNeverTouchesForeignNames(t *testing.T) {
-	existing := []string{"strrl-tunnel", "cfgw-proxy-edge", "cfgw-cloudflared-edge", ""}
+	existing := []string{"legacy-tunnel", "cfgw-proxy-edge", "cfgw-cloudflared-edge", ""}
 	assert.Empty(t, gateway.OrphanTunnels(sets.New[string](), existing),
 		"only cfd_tunnel names with the per-Gateway prefix may be deleted")
 }

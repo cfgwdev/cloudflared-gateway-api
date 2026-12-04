@@ -49,7 +49,7 @@ policy attachment pattern, and we keep policy content out of the
 controller.
 
 ```yaml
-apiVersion: cloudflare-tunnel-ingress-controller.strrl.dev/v1alpha1
+apiVersion: cfgw.dev/v1alpha1
 kind: CloudflareAccess
 metadata:
   name: grafana-access

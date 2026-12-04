@@ -30,8 +30,8 @@ keywords:
   - cloudflare-tunnel
   - gateway-api
 maintainers:
-  - name: STRRL
-    email: im@strrl.dev
+  - name: cfgwdev
+    email: maintainers@cfgw.dev
 annotations:
   # Use this annotation to indicate that this chart version contains security updates, boolean string.
   artifacthub.io/containsSecurityUpdates: "false"

@@ -21,9 +21,8 @@ Prometheus data source. They are also published on grafana.com:
 so you can import them by ID as well.
 
 The per hostname panels need the patched cloudflared image
-(`ghcr.io/strrl/cloudflared`), which is the chart default. See the
-[monitoring guide](https://tunnel.strrl.dev/how-to/monitoring/) for how to
-scrape both metrics endpoints.
+(`ghcr.io/cfgwdev/cloudflared-gateway-api`), which is the chart default. Scrape
+both the controller and cloudflared metrics endpoints to populate the panels.
 
 ## Rebuild from source
 

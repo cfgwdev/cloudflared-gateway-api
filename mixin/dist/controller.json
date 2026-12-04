@@ -492,7 +492,7 @@
    "refresh": "30s",
    "schemaVersion": 39,
    "tags": [
-      "cloudflare-tunnel-ingress-controller"
+      "cfgw-gateway-controller"
    ],
    "templating": {
       "list": [

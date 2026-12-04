@@ -9,7 +9,7 @@
 > (`docs/superpowers/plans/2026-12-04-cloudflare-access.md`) is not part of the
 > tree. Kept for history — do not implement against this document. Stale here:
 >
-> - **The API.** Group `cloudflare-tunnel-ingress-controller.strrl.dev`, kind
+> - **The API.** Group `cfgw.dev`, kind
 >   `CloudflareAccess`, `spec.policies` (references to reusable Access Policies),
 >   `spec.allowedIdentityProviders` and `spec.autoRedirectToIdentity` none exist.
 >   The shipped object is `cfgw.dev/v1alpha1` `AccessPolicy` with `targetRefs` to
@@ -86,7 +86,7 @@ Identification on the Cloudflare side:
 
 ## API
 
-Group `cloudflare-tunnel-ingress-controller.strrl.dev`, version
+Group `cfgw.dev`, version
 `v1alpha1`, kind `CloudflareAccess`, namespaced.
 
 ```go
@@ -191,7 +191,7 @@ Printer columns:
 Example:
 
 ```yaml
-apiVersion: cloudflare-tunnel-ingress-controller.strrl.dev/v1alpha1
+apiVersion: cfgw.dev/v1alpha1
 kind: CloudflareAccess
 metadata:
   name: monitoring-access
@@ -255,7 +255,7 @@ Special cases:
   `TargetNotFound` reports the missing one.
 
 Deletion runs behind the finalizer
-`cloudflare-tunnel-ingress-controller.strrl.dev/access-cleanup`: delete
+`cfgw.dev/access-cleanup`: delete
 the Access Application, then remove the finalizer. If the application
 is already gone, removal succeeds silently.
 

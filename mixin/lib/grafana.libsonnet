@@ -36,7 +36,7 @@
     timezone: '',
     refresh: '30s',
     time: { from: 'now-6h', to: 'now' },
-    tags: ['cloudflare-tunnel-ingress-controller'],
+    tags: ['cfgw-gateway-controller'],
     templating: {
       list: [
         {
