@@ -493,25 +493,26 @@ cannot detect because the include is non-empty.
 
 | Selector / knob | What must exist first | Where it comes from |
 |---|---|---|
-| `devicePostures` | A device posture **integration UID**: WARP enrolled on the fleet **and** a posture check producing that integration | Zero Trust → Devices → Posture checks |
-| `validCertificate`, `certificateCommonNames` | A **root CA uploaded to the account** for mutual TLS; a `common_name` term has nothing to match without it | Zero Trust → Access → Service Auth → Mutual TLS |
-| `accessGroups` | An existing **Cloudflare Access group ID**. v2 references groups; it does not manage their lifecycle | Zero Trust → Access → Groups |
-| `githubOrgs` | A **GitHub IdP connection**; `identityProviderId` is that connection's ID, and `org`/`team` must be visible to it | Zero Trust → Settings → Authentication |
-| `loginMethods`, `allowedIdPs` | **IdP connection IDs** from the same list | Zero Trust → Settings → Authentication |
-| `serviceTokens`, `anyValidServiceToken` | Service tokens already created; v2 references them by **client ID** and does not create or rotate them | Zero Trust → Access → Service Auth → Service Tokens |
-| `approvalGroups[].emailListUUID` | An existing Access **email list**, or use `emailAddresses` instead | Zero Trust → Lists |
-| User Risk Score | **Risk scoring enabled** on the account; no typed struct in cloudflare-go v0.119, so it is reachable only through `raw` | Zero Trust → Settings → Risk score |
+| `devicePostures` | A device posture **integration UID**: WARP enrolled on the fleet **and** a posture check producing that integration | Zero Trust → Reusable components → Posture checks |
+| `validCertificate`, `certificateCommonNames` | A **root CA uploaded to the account *and* associated with the protected hostname(s)** — Access only matches the FQDNs a root CA is associated with, so an upload alone silently denies everyone — plus the client certificates that CA issues | Zero Trust → Access controls → Service credentials → Mutual TLS → **Associated hostnames** |
+| `accessGroups` | An existing **Cloudflare Access rule-group ID**. v2 references groups; it does not manage their lifecycle | Zero Trust → Access controls → Policies → **Rule groups** tab |
+| `githubOrgs` | A **GitHub IdP connection**; `identityProviderId` is that connection's ID, and `org`/`team` must be visible to it | Zero Trust → Integrations → Identity providers |
+| `loginMethods`, `allowedIdPs` | **IdP connection IDs** from the same list | Zero Trust → Integrations → Identity providers |
+| `serviceTokens`, `anyValidServiceToken` | Service tokens already created; v2 references them by **client ID** and does not create or rotate them | Zero Trust → Access controls → Service credentials → Service Tokens |
+| `approvalGroups[].emailListUUID` | An existing Access **email list**, or use `emailAddresses` instead | Zero Trust → Reusable components → Lists |
+| User Risk Score | **Risk scoring enabled** on the account; no typed struct in cloudflare-go v0.119, so it is reachable only through `raw` | Zero Trust → Teams & Resources → Users → Risk score |
 | Gateway / WARP selectors | A Gateway rule / WARP configuration to reference; also `raw`-only | Zero Trust → Gateway |
 | `emails`, `emailDomains`, `everyone`, `countries`, `ipRanges`, `authMethod` | Nothing beyond the two Access token scopes | — |
 
 Two consequences worth stating plainly:
 
 - **Plan tier is an account question, not a controller one.** Posture checks,
-  Gateway rules, risk scoring and mTLS are Zero Trust features whose availability
-  depends on the account's plan. The controller never checks the plan or the
-  feature: if the dashboard does not offer the feature, the ID a spec needs simply
-  does not exist, and the policy fails or matches nobody. Settle that on the
-  account before writing the spec.
+  Gateway rules, risk scoring, mTLS and Browser Isolation (`isolationRequired`)
+  are Zero Trust features whose availability depends on the account's plan. The
+  controller never checks the plan or the feature: if the dashboard does not offer
+  the feature — Browser Isolation is the clearest case, Cloudflare documents it as
+  requiring the add-on — the ID a spec needs simply does not exist, and the policy
+  fails or matches nobody. Settle that on the account before writing the spec.
 - **Posture and certificate terms are silent when wrong.** A geo or email term is
   obviously wrong at the login page; a posture UID no enrolled device satisfies
   looks like a working policy that refuses everyone. Enroll one test device and
@@ -531,14 +532,16 @@ they are told apart by where the error appears, not by re-reading the spec:
 
 | Failure | Where it appears | Signature | Was anything written? |
 |---|---|---|---|
-| Malformed `raw` term | controller **log/error only** — status conditions do not change | `ensure access application <hostname>: build access policies for <hostname>: access rule <i> require: raw term <n>: must be a non-empty JSON object`, or `… raw term <n>: unexpected end of JSON input` when the term does not parse | **No.** Policies are shaped before any Cloudflare call, so there is no `list access tags` / `create access application` line and the hostname keeps the policies it had |
+| Malformed `raw` term | controller **log/error only** — status conditions do not change | `ensure access application <hostname>: build access policies for <hostname>: access rule <i> require: raw term <n>: must be a non-empty JSON object` — the only `raw` rejection reachable in practice: `null`, `123`, `"x"`, `[]` and `{}` all parse, and each `raw` item is stored as a JSON value, so a syntax error cannot arrive through the API server | **No.** Policies are shaped before any Cloudflare call, so there is no `list access tags` / `create access application` line and the hostname keeps the policies it had |
 | Spec admits no one | **status** on the AccessPolicy | `Accepted=False InvalidRules` and `Programmed=False InvalidRules`, message `no rule admits anyone; add an Allow or Bypass rule that selects someone …` | No; an already-provisioned application keeps its previous policies |
 | Token scope missing | controller **log/error only**, no conditions at all | `ensure access application <hostname>: list access tags: … forbidden` (Tags absent, checked first) or `… list access applications: … forbidden` (Tags present, Apps absent), HTTP `403` | No application is attempted |
 
-The `build access policies` segment is the discriminator in the first signature:
-it is emitted before the tag list is touched, so a `raw` typo can never be a token
-problem. Conversely, a policy with no conditions **and** no status is a token,
-never a rules problem.
+Two of those three leave the status untouched, so read the error string, not the
+conditions: a `build access policies` segment means the spec is at fault, and it
+is emitted before the tag list is touched, so a `raw` typo can never be a token
+problem; a `list access tags` / `list access applications` segment means the
+token. Status conditions appear only when admission already decided, and then
+they name the reason.
 
 `InvalidRules` now also catches the v2 shapes: a rule with only `require`, only
 `exclude`, every selector `false` or blank, or only `Deny` rules. `ServiceAuth`
@@ -547,7 +550,10 @@ service-token-only policy is accepted.
 
 **Verify a v2 policy.** Against the route from Task 4 (hostname `echo.0xk3m.dev`
 here), replace the Step 4 policy with the worked example — staff of the domain AND
-in one country AND on a managed device:
+in one country AND on a managed device. **Substitute your own values**: `VN` is
+the author's country and `<posture-integration-uid>` is a placeholder for the
+integration you created above; leave either as-is and the policy will admit nobody
+or fewer people than you meant:
 
 ```bash
 kubectl -n demo apply -f - <<'YAML'
@@ -574,18 +580,25 @@ kubectl -n demo get accesspolicy echo -o jsonpath='{range .status.conditions[*]}
 curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | grep -iE '^(HTTP|location)'
 ```
 
-Expected: `Accepted=True Programmed`, `Programmed=True Programmed`, and the same
-`HTTP/2 302` to `/cdn-cgi/access/login/...` as Step 6. An admitted address from
-outside `VN` now reaches the deny page instead of the application, because the
-require list is AND-ed onto the include.
+Expected: `Accepted=True Programmed` and `Programmed=True Programmed`. Those two
+prove the spec compiled and was written; they say nothing about who gets in, and
+**neither does the `302`**. Any hostname that already has an Access application
+redirects to `/cdn-cgi/access/login/...` whether its policies admit your address
+or admit nobody, because the policy is evaluated after you authenticate — a
+require term no identity satisfies looks identical from the outside. A request
+alone cannot tell "admits staff" from "admits nobody".
 
-Confirm the **shape** in the dashboard, because that is where AND and NOT are
-visible: Zero Trust → Access → Applications → `cfgw: echo.0xk3m.dev` → Policies
-shows **one** policy, `cfgw: allow 0`, precedence `1`. Edit it: *Include* holds
-one `email_domain` term, *Require* holds a `geo` term and a `device_posture` term.
-One rule is one policy — three rules show three policies, never a cartesian
-expansion — and a rule whose effective include is empty produces no policy at all,
-so its precedence number is absent from the sequence.
+Confirm the **shape** in the dashboard; that is the discriminating check, because
+AND and NOT are only visible there: Zero Trust → Access controls → Applications →
+`cfgw: echo.0xk3m.dev` → Policies shows **one** policy, `cfgw: allow 0`, precedence
+`1`. Edit it: *Include* holds one `email_domain` term, *Require* holds a `geo` term
+and a `device_posture` term — that is the difference the `302` cannot show. Then
+prove the outcome with one real login from an admitted identity: a browser that
+satisfies the terms reaches the application, and an admitted address from outside
+the country you named reaches the deny page instead, because the require list is
+AND-ed onto the include. One rule is one policy — three rules show three policies,
+never a cartesian expansion — and a rule whose effective include is empty produces
+no policy at all, so its precedence number is absent from the sequence.
 
 To check an `exclude`, add `exclude: {emails: ["someone@0xk3m.dev"]}` to the same
 rule and expect the policy to gain an *Exclude* list while remaining a single

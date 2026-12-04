@@ -45,6 +45,41 @@ API takes as plain values (`sameSiteCookieAttribute`, `customDenyMessage`,
 `customDenyURL`) are sent only when set, so an absent field keeps Cloudflare's
 default.
 
+### AccessCORS
+
+The value of `cors`. Every field is a plain value rather than a pointer, and the
+builder forwards the object whole; the API payload omits empty values, so an
+unset field — and an explicit `false`, which is the same value — leaves
+Cloudflare's default in place instead of forcing it off. Leaving `cors` out
+entirely sends nothing and keeps Access's own cross-origin policy.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `allowedMethods` | `[]string` | Methods a cross-origin request may use. Items `MinLength=1`. |
+| `allowedOrigins` | `[]string` | Origins a cross-origin request may come from. Items `MinLength=1`. |
+| `allowedHeaders` | `[]string` | Headers a cross-origin request may send. Items `MinLength=1`. |
+| `allowAllMethods` | `bool` | Any method. |
+| `allowAllHeaders` | `bool` | Any header. |
+| `allowAllOrigins` | `bool` | Any origin. |
+| `allowCredentials` | `bool` | A cross-origin request may carry credentials. |
+| `maxAge` | `int` | Seconds a browser may cache the preflight response. `Minimum=0`; `0` is omitted. |
+
+### ApprovalGroup
+
+The value of `approvalGroups[]`, read only when `approvalRequired` is `true`. No
+CRD defaults. An omitted `approvalsNeeded` is `0`, which the builder forwards as
+"unset" — the field is omitted from the API payload — so Cloudflare applies its
+own default. `emailListUUID` has no `MinLength`: leaving it empty is exactly how a
+group names its approvers directly through `emailAddresses`. A group that names
+neither is operator error, and Cloudflare rejects it loudly rather than the
+controller dropping an approver the operator named.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `emailListUUID` | `string` | Cloudflare Access email list holding the approvers. Empty when `emailAddresses` is used. |
+| `emailAddresses` | `[]string` | Approvers by address. Items `MinLength=1`. |
+| `approvalsNeeded` | `int` | How many of the group must approve. `Minimum=1`; unset (`0`) lets Cloudflare apply its default. |
+
 ### AccessRule
 
 | Field | Type | Notes |
@@ -79,15 +114,17 @@ selector-less.
 
 One reusable type, used by `include`, `require` and `exclude` alike. Every field
 is optional and an empty struct selects nobody. Each typed field maps to one
-`AccessGroup*` selector in the Cloudflare Access API:
+`AccessGroup*` selector in the Cloudflare Access API. The JSON keys are the
+library's own struct tags — that is the term Cloudflare receives — so a `raw` term
+meant to stand in for a typed selector can be copied from this column:
 
 | Field | Type | Maps to (`cloudflare-go` v0.119) |
 |-------|------|----------------------------------|
 | `emails` | `[]string` | `AccessGroupEmail` — `{"email":{"email":…}}` |
 | `emailDomains` | `[]string` | `AccessGroupEmailDomain` — `{"email_domain":{"domain":…}}` |
 | `everyone` | `*bool` | `AccessGroupEveryone` — `{"everyone":{}}` |
-| `serviceTokens` | `[]string` (client IDs) | `AccessGroupServiceToken` — `{"service_token":{"id":…}}` |
-| `anyValidServiceToken` | `*bool` | `AccessGroupAnyValidServiceToken` |
+| `serviceTokens` | `[]string` (client IDs) | `AccessGroupServiceToken` — `{"service_token":{"token_id":…}}` |
+| `anyValidServiceToken` | `*bool` | `AccessGroupAnyValidServiceToken` — `{"any_valid_service_token":{}}` |
 | `ipRanges` | `[]string` (CIDR) | `AccessGroupIP` — `{"ip":{"ip":…}}` |
 | `countries` | `[]string` (ISO-3166-1 alpha-2) | `AccessGroupGeo` — `{"geo":{"country_code":…}}` |
 | `loginMethods` | `[]string` (IdP IDs) | `AccessGroupLoginMethod` — `{"login_method":{"id":…}}` |
@@ -100,9 +137,12 @@ is optional and an empty struct selects nobody. Each typed field maps to one
 | `raw` | `[]apiextensionsv1.JSON` | appended verbatim to the term list — see [raw](#raw-escape-hatch) |
 
 Boolean selectors emit a term only when `true`; `false` and an absent field
-select nobody. String values are trimmed and a blank value is skipped — the
-schema's `MinLength=1` already refuses the empty one at admission, and a value
-that slipped past it must not be sent either.
+select nobody. String values are trimmed and a blank value is skipped. For the
+`[]string` fields, `MinLength=1` on the items already refuses an empty string at
+admission, which leaves only a whitespace-only value for that skip to catch.
+`authMethod` and `githubOrgs[].team` carry no `MinLength`, so for those two the
+builder's trim/skip is the only protection: an empty or blank value emits no term
+and therefore adds no condition.
 
 ```yaml
 # everyone in the org except contractors
