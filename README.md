@@ -59,10 +59,6 @@ Ready-made Grafana dashboards are available for the controller
 ([25660](https://grafana.com/grafana/dashboards/25660)); source and setup live in
 [`mixin/`](mixin/).
 
-![Grafana dashboard for the controller](./docs/assets/grafana-dashboard-controller.png)
-
-![Grafana dashboard for cloudflared traffic](./docs/assets/grafana-dashboard-cloudflared.png)
-
 ## Local development with Skaffold
 
 Install [Skaffold](https://skaffold.dev), then:
