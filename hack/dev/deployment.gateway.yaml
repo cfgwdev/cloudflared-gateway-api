@@ -170,6 +170,23 @@ rules:
       - update
       - patch
       - delete
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - accesspolicies
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - accesspolicies/status
+    verbs:
+      - update
+      - patch
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -138,6 +138,7 @@ func TestShippedRBACAllowsAccessPolicyReconciliation(t *testing.T) {
 	for _, path := range []string{
 		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
 		"../../hack/dev/deployment.yaml",
+		"../../hack/dev/deployment.gateway.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
 			body, err := os.ReadFile(path)
