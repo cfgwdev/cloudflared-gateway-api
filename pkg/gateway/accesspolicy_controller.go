@@ -1,0 +1,440 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	"github.com/pkg/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+)
+
+// Reason strings for the Accepted and Programmed conditions of an AccessPolicy.
+// They follow the Gateway API convention of a CamelCase summary a user can match
+// on, and they are the only vocabulary this reconciler reports.
+const (
+	// AccessReasonInvalidRules means no rule selects anyone, so the resulting
+	// Access application would admit no one. The policy is not claimed.
+	AccessReasonInvalidRules = "InvalidRules"
+	// AccessReasonTargetNotFound means a targetRef names no HTTPRoute in the
+	// policy's namespace.
+	AccessReasonTargetNotFound = "TargetNotFound"
+	// AccessReasonNoServedHostnames means the targets exist but serve nothing
+	// through a Gateway listener this controller serves.
+	AccessReasonNoServedHostnames = "NoServedHostnames"
+	// AccessReasonConflicted means another, older AccessPolicy claims a hostname
+	// this policy also targets; that hostname is left to its owner.
+	AccessReasonConflicted = "Conflicted"
+	// AccessReasonProgrammed means every hostname this policy owns was handed to
+	// the provisioner.
+	AccessReasonProgrammed = "Programmed"
+)
+
+// AccessPolicyReconciler turns an AccessPolicy into Cloudflare Access
+// applications for the hostnames its target routes serve.
+type AccessPolicyReconciler struct {
+	client.Client
+
+	Provisioner CloudflareProvisioner
+}
+
+// Reconcile decides deletion first, then validates, claims, resolves the targets
+// and provisions the hostnames this policy owns.
+func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := ctrl.LoggerFrom(ctx)
+
+	policy := &cfgwv1.AccessPolicy{}
+	if err := r.Get(ctx, req.NamespacedName, policy); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !policy.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(policy, Finalizer) {
+			return ctrl.Result{}, nil
+		}
+		if err := r.teardown(ctx, policy); err != nil {
+			// Keeping the finalizer is what stops Kubernetes collecting the
+			// policy while its Access applications still exist.
+			return ctrl.Result{}, errors.Wrap(err, "teardown access policy")
+		}
+		controllerutil.RemoveFinalizer(policy, Finalizer)
+		if err := r.Update(ctx, policy); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		logger.V(1).Info("access policy released", "namespace", policy.Namespace, "name", policy.Name)
+		return ctrl.Result{}, nil
+	}
+
+	if !cfgwv1.HasRule(policy.Spec) {
+		return ctrl.Result{}, r.setStatus(ctx, policy,
+			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonInvalidRules,
+				"no rule selects anyone; an Access application with no policy admits no one"),
+			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonInvalidRules,
+				"no rule selects anyone"),
+		)
+	}
+
+	if !controllerutil.ContainsFinalizer(policy, Finalizer) {
+		controllerutil.AddFinalizer(policy, Finalizer)
+		if err := r.Update(ctx, policy); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.V(1).Info("access policy claimed", "namespace", policy.Namespace, "name", policy.Name)
+		return ctrl.Result{}, nil
+	}
+
+	hostnames, found, err := policyServedHostnames(ctx, r.Client, policy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !found {
+		return ctrl.Result{}, r.setStatus(ctx, policy,
+			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonTargetNotFound,
+				"a targetRef names no HTTPRoute in this namespace"),
+		)
+	}
+	if len(hostnames) == 0 {
+		return ctrl.Result{}, r.setStatus(ctx, policy,
+			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonNoServedHostnames,
+				"the target routes serve no hostname through a Gateway listener this controller serves"),
+		)
+	}
+
+	owned, conflicted, err := claimedHostnames(ctx, r.Client, policy, hostnames)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// The hostnames this policy owns are still provisioned when another is
+	// conflicted: one conflict must not disable the rest of the policy.
+	for _, hostname := range owned {
+		if err := r.Provisioner.EnsureAccessApp(ctx, hostname, policy.Spec); err != nil {
+			return ctrl.Result{}, errors.Wrapf(err, "ensure access application %s", hostname)
+		}
+	}
+
+	// Whatever was provisioned, a conflict rejects the whole policy, so the
+	// status is Conflicted and never Programmed.
+	if len(conflicted) > 0 {
+		message := fmt.Sprintf("hostnames already claimed by another AccessPolicy: %s", strings.Join(sortedUnique(conflicted), ", "))
+		return ctrl.Result{}, r.setStatus(ctx, policy,
+			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonConflicted, message),
+			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonConflicted, message),
+		)
+	}
+
+	logger.V(1).Info("access policy programmed", "namespace", policy.Namespace, "name", policy.Name, "hostnames", owned)
+	return ctrl.Result{}, r.setStatus(ctx, policy,
+		accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+		accessCondition(policy, "Programmed", metav1.ConditionTrue, AccessReasonProgrammed, "access applications programmed"),
+	)
+}
+
+// teardown removes every Access application policy may have caused. The set is
+// the union of the hostnames its targets currently serve and the hostnames they
+// declare, because a route whose status has gone is still one this policy may
+// have provisioned. DeleteAccessApp only removes applications this installation
+// tagged, so an over-broad list is safe.
+func (r *AccessPolicyReconciler) teardown(ctx context.Context, policy *cfgwv1.AccessPolicy) error {
+	for _, hostname := range deletionHostnames(ctx, r.Client, policy) {
+		if err := r.Provisioner.DeleteAccessApp(ctx, hostname); err != nil {
+			return errors.Wrapf(err, "delete access application %s", hostname)
+		}
+	}
+	return nil
+}
+
+// setStatus writes the two condition types, and only when they changed, so a
+// reconcile that found nothing to do does not churn the object.
+func (r *AccessPolicyReconciler) setStatus(ctx context.Context, policy *cfgwv1.AccessPolicy, conditions ...metav1.Condition) error {
+	changed := false
+	for _, condition := range conditions {
+		if meta.SetStatusCondition(&policy.Status.Conditions, condition) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := r.Status().Update(ctx, policy); err != nil {
+		return errors.Wrap(err, "update access policy status")
+	}
+	ctrl.LoggerFrom(ctx).V(1).Info("access policy status updated", "namespace", policy.Namespace, "name", policy.Name)
+	return nil
+}
+
+func accessCondition(policy *cfgwv1.AccessPolicy, conditionType string, status metav1.ConditionStatus, reason, message string) metav1.Condition {
+	return metav1.Condition{
+		Type:               conditionType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: policy.Generation,
+	}
+}
+
+// policyServedHostnames resolves the policy's targets and returns the sorted
+// union of the hostnames they serve. found is false when a targetRef names no
+// HTTPRoute in the policy's namespace.
+func policyServedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]string, bool, error) {
+	routes, found, err := targetRoutes(ctx, c, policy)
+	if err != nil || !found {
+		return nil, found, err
+	}
+
+	var hostnames []string
+	for _, route := range routes {
+		served, err := RouteServedHostnames(ctx, c, route)
+		if err != nil {
+			return nil, false, err
+		}
+		hostnames = append(hostnames, served...)
+	}
+	return sortedUnique(hostnames), true, nil
+}
+
+// deletionHostnames is the union of the served hostnames and the declared
+// hostnames of the targets, sorted.
+func deletionHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) []string {
+	routes, _, err := targetRoutes(ctx, c, policy)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("unable to resolve the targets while tearing down", "accesspolicy", policy.Name, "error", err)
+		return nil
+	}
+
+	var hostnames []string
+	for _, route := range routes {
+		for _, hostname := range route.Spec.Hostnames {
+			hostnames = append(hostnames, string(hostname))
+		}
+		served, err := RouteServedHostnames(ctx, c, route)
+		if err != nil {
+			ctrl.LoggerFrom(ctx).V(1).Info("unable to recompute the served hostnames while tearing down", "accesspolicy", policy.Name, "error", err)
+			continue
+		}
+		hostnames = append(hostnames, served...)
+	}
+	return sortedUnique(hostnames)
+}
+
+// targetRoutes reads the HTTPRoutes the policy's targetRefs name, in the policy's
+// own namespace. A ref of another kind, or one naming no route, makes found
+// false: v1 targets HTTPRoute only and guessing would protect the wrong object.
+func targetRoutes(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]*gatewayv1.HTTPRoute, bool, error) {
+	routes := make([]*gatewayv1.HTTPRoute, 0, len(policy.Spec.TargetRefs))
+	for _, ref := range policy.Spec.TargetRefs {
+		if string(ref.Kind) != "HTTPRoute" || string(ref.Group) != gatewayv1.GroupVersion.Group {
+			return nil, false, nil
+		}
+		route := &gatewayv1.HTTPRoute{}
+		err := c.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: string(ref.Name)}, route)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, false, nil
+			}
+			return nil, false, errors.Wrapf(err, "get HTTPRoute %q", ref.Name)
+		}
+		routes = append(routes, route)
+	}
+	return routes, true, nil
+}
+
+// claimedHostnames splits hostnames into the ones policy owns and the ones an
+// older AccessPolicy claims. Ownership is decided from the live policies, not
+// Cloudflare, so it is deterministic and holds while Cloudflare is unreachable.
+func claimedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy, hostnames []string) ([]string, []string, error) {
+	claimants, err := claimantIndex(ctx, c, policy)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var owned, conflicted []string
+	for _, hostname := range hostnames {
+		if owner, ok := claimants[hostname]; ok && owner != policyKey(policy) {
+			conflicted = append(conflicted, hostname)
+			continue
+		}
+		owned = append(owned, hostname)
+	}
+	return owned, conflicted, nil
+}
+
+// claimantIndex maps each hostname to the earliest live AccessPolicy claiming it,
+// ordered by creationTimestamp, then namespace, then name. Wildcards are compared
+// as literal strings.
+func claimantIndex(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) (map[string]types.NamespacedName, error) {
+	policies := &cfgwv1.AccessPolicyList{}
+	if err := c.List(ctx, policies); err != nil {
+		return nil, errors.Wrap(err, "list AccessPolicies")
+	}
+
+	live := make([]*cfgwv1.AccessPolicy, 0, len(policies.Items))
+	for i := range policies.Items {
+		candidate := &policies.Items[i]
+		if !candidate.DeletionTimestamp.IsZero() {
+			continue
+		}
+		live = append(live, candidate)
+	}
+	// The earliest claimant is the one created first, then the one whose
+	// namespace sorts first, then its name.
+	sort.SliceStable(live, func(i, j int) bool {
+		return claimantBefore(live[i], live[j])
+	})
+
+	index := make(map[string]types.NamespacedName)
+	for _, candidate := range live {
+		if !cfgwv1.HasRule(candidate.Spec) {
+			continue
+		}
+		served, found, err := policyServedHostnames(ctx, c, candidate)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		for _, hostname := range served {
+			if _, taken := index[hostname]; !taken {
+				index[hostname] = policyKey(candidate)
+			}
+		}
+	}
+	return index, nil
+}
+
+func policyKey(policy *cfgwv1.AccessPolicy) types.NamespacedName {
+	return types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+}
+
+// claimantBefore is the hostname ownership order: creationTimestamp, then
+// namespace, then name.
+func claimantBefore(a, b *cfgwv1.AccessPolicy) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return policyKey(a).String() < policyKey(b).String()
+}
+
+// RouteServedHostnames is the deduped, sorted set of hostnames route serves
+// across the Gateways its parentRefs name. A parentRef counts only when the
+// route's own status says it accepted that parent for this controller, which is
+// what routeAcceptedOn decides; a parentRef whose Gateway does not exist is
+// skipped.
+func RouteServedHostnames(ctx context.Context, c client.Client, route *gatewayv1.HTTPRoute) ([]string, error) {
+	routeNs, err := readNamespace(ctx, c, route.Namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	var hostnames []string
+	for i := range route.Spec.ParentRefs {
+		ref := &route.Spec.ParentRefs[i]
+		if !parentRefIsGateway(ref) || !routeAcceptedOn(route, ref) {
+			continue
+		}
+
+		gw := &gatewayv1.Gateway{}
+		err := c.Get(ctx, types.NamespacedName{Namespace: effectiveParentNamespace(route, *ref), Name: string(ref.Name)}, gw)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, errors.Wrapf(err, "get Gateway %q", ref.Name)
+		}
+
+		for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
+			served, ok := IntersectingHostnames(listener, route)
+			if !ok {
+				continue
+			}
+			hostnames = append(hostnames, served...)
+		}
+	}
+	return sortedUnique(hostnames), nil
+}
+
+// parentRefIsGateway reports whether ref names a Gateway of the Gateway API group.
+func parentRefIsGateway(ref *gatewayv1.ParentReference) bool {
+	group := gatewayv1.GroupVersion.Group
+	if ref.Group != nil {
+		group = string(*ref.Group)
+	}
+	kind := "Gateway"
+	if ref.Kind != nil {
+		kind = string(*ref.Kind)
+	}
+	return group == gatewayv1.GroupVersion.Group && kind == "Gateway"
+}
+
+// SetupWithManager registers the reconciler for every AccessPolicy, and re-runs
+// the policies that target a route when it appears, changes, or reports new
+// status.
+func (r *AccessPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("accesspolicy").
+		For(&cfgwv1.AccessPolicy{}).
+		Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.policiesTargetingRoute)).
+		Complete(r)
+}
+
+// policiesTargetingRoute enqueues every AccessPolicy in the route's namespace
+// whose targetRefs name it.
+func (r *AccessPolicyReconciler) policiesTargetingRoute(ctx context.Context, obj client.Object) []reconcile.Request {
+	route, ok := obj.(*gatewayv1.HTTPRoute)
+	if !ok {
+		return nil
+	}
+
+	policies := &cfgwv1.AccessPolicyList{}
+	if err := r.List(ctx, policies, client.InNamespace(route.Namespace)); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list AccessPolicies for HTTPRoute change", "httproute", route.Name)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		if !targetsRoute(policy, route.Name) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: policyKey(policy)})
+	}
+	return requests
+}
+
+func targetsRoute(policy *cfgwv1.AccessPolicy, name string) bool {
+	for _, ref := range policy.Spec.TargetRefs {
+		if string(ref.Kind) == "HTTPRoute" && string(ref.Group) == gatewayv1.GroupVersion.Group && string(ref.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// sortedUnique returns values sorted, deduped, never nil.
+func sortedUnique(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
