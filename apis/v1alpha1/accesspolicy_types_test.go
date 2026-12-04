@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,6 +9,28 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 )
+
+// everySelector is one AccessSelectors per dimension, each selecting someone, so
+// the admission and emptiness tests cover exactly the same set.
+func everySelector() map[string]AccessSelectors {
+	return map[string]AccessSelectors{
+		"emails":                   {Emails: []string{"a@example.com"}},
+		"email-domains":            {EmailDomains: []string{"example.com"}},
+		"everyone":                 {Everyone: ptr.To(true)},
+		"service-tokens":           {ServiceTokens: []string{"token-id"}},
+		"any-valid-service-token":  {AnyValidServiceToken: ptr.To(true)},
+		"ip-ranges":                {IPRanges: []string{"10.0.0.0/8"}},
+		"countries":                {Countries: []string{"VN"}},
+		"login-methods":            {LoginMethods: []string{"idp-id"}},
+		"auth-method":              {AuthMethod: ptr.To("mfa")},
+		"device-postures":          {DevicePostures: []string{"integration-uid"}},
+		"valid-certificate":        {ValidCertificate: ptr.To(true)},
+		"certificate-common-names": {CertificateCommonNames: []string{"client.example.com"}},
+		"github-orgs":              {GitHubOrgs: []GitHubOrgRef{{Org: "acme", Team: "platform", IdentityProviderID: "idp-id"}}},
+		"access-groups":            {AccessGroups: []string{"group-id"}},
+		"raw":                      {Raw: []apiextensionsv1.JSON{{Raw: []byte(`{"gateway":{"id":"g1"}}`)}}},
+	}
+}
 
 func TestAccessPolicyRegisteredInScheme(t *testing.T) {
 	s := runtime.NewScheme()
@@ -51,25 +74,8 @@ func TestHasRuleAcceptsEverySelector(t *testing.T) {
 	require.True(t, HasRule(AccessPolicySpec{Rules: []AccessRule{{Everyone: &yes}}}))
 	require.True(t, HasRule(AccessPolicySpec{Rules: []AccessRule{{ServiceTokens: []string{"token-id"}}}}))
 
-	selectors := map[string]AccessSelectors{
-		"include-emails":                  {Emails: []string{"a@example.com"}},
-		"include-email-domains":           {EmailDomains: []string{"example.com"}},
-		"include-everyone":                {Everyone: &yes},
-		"include-service-tokens":          {ServiceTokens: []string{"token-id"}},
-		"include-any-valid-service-token": {AnyValidServiceToken: &yes},
-		"include-ip-ranges":               {IPRanges: []string{"10.0.0.0/8"}},
-		"include-countries":               {Countries: []string{"VN"}},
-		"include-login-methods":           {LoginMethods: []string{"idp-id"}},
-		"include-auth-method":             {AuthMethod: ptr.To("mfa")},
-		"include-device-postures":         {DevicePostures: []string{"integration-uid"}},
-		"include-valid-certificate":       {ValidCertificate: &yes},
-		"include-certificate-common-name": {CertificateCommonNames: []string{"client.example.com"}},
-		"include-github-orgs":             {GitHubOrgs: []GitHubOrgRef{{Org: "acme", Team: "platform", IdentityProviderID: "idp-id"}}},
-		"include-access-groups":           {AccessGroups: []string{"group-id"}},
-		"include-raw":                     {Raw: []apiextensionsv1.JSON{{Raw: []byte(`{"gateway":{"id":"g1"}}`)}}},
-	}
-	for name, selector := range selectors {
-		t.Run(name, func(t *testing.T) {
+	for name, selector := range everySelector() {
+		t.Run("include-"+name, func(t *testing.T) {
 			require.True(t, HasRule(AccessPolicySpec{Rules: []AccessRule{{
 				Decision: AccessDecisionAllow,
 				Include:  &selector,
@@ -204,6 +210,65 @@ func TestHasRuleRequireOnlyRuleAdmitsNoOne(t *testing.T) {
 			Countries: []string{"VN"},
 		},
 	}}}))
+	require.False(t, HasRule(AccessPolicySpec{Rules: []AccessRule{{
+		Decision: AccessDecisionServiceAuth,
+		Require:  &AccessSelectors{AnyValidServiceToken: ptr.To(true)},
+	}}}), "ServiceAuth that only requires a service token admits no one")
+}
+
+// SelectsSomeone is the exported emptiness predicate the Access builder shares
+// with admission: one rule passes HasRule only if this answers true, and the
+// builder emits no policy when it answers false, so the two can never disagree
+// about a rule.
+func TestSelectsSomeoneCountsEveryDimension(t *testing.T) {
+	for name, selector := range everySelector() {
+		t.Run(name, func(t *testing.T) {
+			require.True(t, SelectsSomeone(selector))
+		})
+	}
+
+	require.False(t, SelectsSomeone(AccessSelectors{}), "an empty selector set selects nobody")
+	require.False(t, SelectsSomeone(AccessSelectors{
+		Everyone:             ptr.To(false),
+		AnyValidServiceToken: ptr.To(false),
+		ValidCertificate:     ptr.To(false),
+		AuthMethod:           ptr.To(" "),
+		GitHubOrgs:           []GitHubOrgRef{{Team: "platform", IdentityProviderID: "idp-id"}},
+		Raw:                  []apiextensionsv1.JSON{{}},
+	}), "false pointers, blank text, an org-less GitHub ref and empty raw terms select nobody")
+}
+
+// Kubernetes API conventions require camelCase JSON field names. The Cloudflare
+// snake_case spellings belong to the builder's converter, not to a published CRD
+// field a user has to type.
+func TestAccessCORSJSONFieldNamesAreCamelCase(t *testing.T) {
+	encoded, err := json.Marshal(AccessCORS{
+		AllowedMethods:   []string{"GET"},
+		AllowedOrigins:   []string{"https://example.com"},
+		AllowedHeaders:   []string{"X-Test"},
+		AllowAllMethods:  true,
+		AllowAllHeaders:  true,
+		AllowAllOrigins:  true,
+		AllowCredentials: true,
+		MaxAge:           300,
+	})
+	require.NoError(t, err)
+
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.Len(t, fields, 8, "every CORS field is set, so the encoded set is the full one")
+	for _, name := range []string{
+		"allowedMethods",
+		"allowedOrigins",
+		"allowedHeaders",
+		"allowAllMethods",
+		"allowAllHeaders",
+		"allowAllOrigins",
+		"allowCredentials",
+		"maxAge",
+	} {
+		require.Contains(t, fields, name)
+	}
 }
 
 // Exclude is NOT: it can only remove identities that some include term admitted.
@@ -306,7 +371,8 @@ func TestEffectiveIncludeOfASelectorlessRuleIsEmpty(t *testing.T) {
 
 // Merge must not alias the rule's own slices: the caller keeps its spec intact
 // and an append into the merged slice cannot overwrite a value the rule still
-// points at.
+// points at. Both merge branches are covered, including the one that keeps the
+// include list as-is because no flat value contributed.
 func TestEffectiveIncludeDoesNotAliasTheRule(t *testing.T) {
 	include := &AccessSelectors{Emails: []string{"include@example.com"}}
 	rule := AccessRule{Emails: []string{"flat@example.com"}, Include: include}
@@ -316,6 +382,13 @@ func TestEffectiveIncludeDoesNotAliasTheRule(t *testing.T) {
 
 	require.Equal(t, []string{"flat@example.com"}, rule.Emails)
 	require.Equal(t, []string{"include@example.com"}, include.Emails)
+
+	includeOnly := AccessRule{Include: &AccessSelectors{Emails: []string{"include@example.com"}}}
+	mergedOnly := EffectiveInclude(includeOnly)
+	mergedOnly.Emails[0] = "mutated@example.com"
+
+	require.Equal(t, []string{"include@example.com"}, includeOnly.Include.Emails,
+		"with no flat value the merged list is still a copy of the include list")
 }
 
 // Everyone and the boolean selectors are unioned, not appended: true wins over

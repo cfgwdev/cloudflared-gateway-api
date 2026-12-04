@@ -99,44 +99,44 @@ spec:
                 description: CORS is the cross-origin policy Access applies to the
                   application.
                 properties:
-                  allow_all_headers:
+                  allowAllHeaders:
                     description: AllowAllHeaders lets a cross-origin request send
                       any header.
                     type: boolean
-                  allow_all_methods:
+                  allowAllMethods:
                     description: AllowAllMethods lets a cross-origin request use any
                       HTTP method.
                     type: boolean
-                  allow_all_origins:
+                  allowAllOrigins:
                     description: AllowAllOrigins lets any origin make a cross-origin
                       request.
                     type: boolean
-                  allow_credentials:
+                  allowCredentials:
                     description: AllowCredentials lets a cross-origin request carry
                       credentials.
                     type: boolean
-                  allowed_headers:
+                  allowedHeaders:
                     description: AllowedHeaders are the request headers a cross-origin
                       request may send.
                     items:
                       minLength: 1
                       type: string
                     type: array
-                  allowed_methods:
+                  allowedMethods:
                     description: AllowedMethods are the HTTP methods a cross-origin
                       request may use.
                     items:
                       minLength: 1
                       type: string
                     type: array
-                  allowed_origins:
+                  allowedOrigins:
                     description: AllowedOrigins are the origins a cross-origin request
                       may come from.
                     items:
                       minLength: 1
                       type: string
                     type: array
-                  max_age:
+                  maxAge:
                     description: |-
                       MaxAge is how long, in seconds, a browser may cache the preflight
                       response.
@@ -197,14 +197,19 @@ spec:
                       - ServiceAuth
                       type: string
                     emailDomains:
-                      description: EmailDomains are the domains whose addresses this
-                        rule applies to.
+                      description: |-
+                        EmailDomains are the domains whose addresses this rule applies to. Prefer
+                        Include: this field stays honored as include shorthand and is merged into
+                        the effective include.
                       items:
                         minLength: 1
                         type: string
                       type: array
                     emails:
-                      description: Emails are the addresses this rule applies to.
+                      description: |-
+                        Emails are the addresses this rule applies to. Prefer Include: this field
+                        stays honored as include shorthand and is merged into the effective
+                        include.
                       items:
                         minLength: 1
                         type: string
@@ -212,7 +217,8 @@ spec:
                     everyone:
                       description: |-
                         Everyone selects every identity. True matches anyone; false and unset
-                        select no one.
+                        select no one. Prefer Include: this field stays honored as include
+                        shorthand and is merged into the effective include.
                       type: boolean
                     exclude:
                       description: |-
@@ -330,6 +336,10 @@ spec:
                             this API does not model yet, such as WARP, Gateway, OIDC claims and user
                             risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
                             passed verbatim into the Access term list. Advanced and unstable.
+
+                            Admission counts any non-blank entry as a selector, so a raw: [{}] term
+                            admits someone even though it carries no condition. Cloudflare rejecting
+                            such a term is a reconcile failure by design, not a silent drop.
                           items:
                             x-kubernetes-preserve-unknown-fields: true
                           type: array
@@ -463,6 +473,10 @@ spec:
                             this API does not model yet, such as WARP, Gateway, OIDC claims and user
                             risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
                             passed verbatim into the Access term list. Advanced and unstable.
+
+                            Admission counts any non-blank entry as a selector, so a raw: [{}] term
+                            admits someone even though it carries no condition. Cloudflare rejecting
+                            such a term is a reconcile failure by design, not a silent drop.
                           items:
                             x-kubernetes-preserve-unknown-fields: true
                           type: array
@@ -597,6 +611,10 @@ spec:
                             this API does not model yet, such as WARP, Gateway, OIDC claims and user
                             risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
                             passed verbatim into the Access term list. Advanced and unstable.
+
+                            Admission counts any non-blank entry as a selector, so a raw: [{}] term
+                            admits someone even though it carries no condition. Cloudflare rejecting
+                            such a term is a reconcile failure by design, not a silent drop.
                           items:
                             x-kubernetes-preserve-unknown-fields: true
                           type: array
@@ -618,7 +636,8 @@ spec:
                     serviceTokens:
                       description: |-
                         ServiceTokens are the Cloudflare Access service token client IDs this
-                        rule applies to.
+                        rule applies to. Prefer Include: this field stays honored as include
+                        shorthand and is merged into the effective include.
                       items:
                         minLength: 1
                         type: string

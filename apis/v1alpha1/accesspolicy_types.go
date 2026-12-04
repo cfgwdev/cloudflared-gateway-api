@@ -127,6 +127,10 @@ type AccessSelectors struct {
 	// risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
 	// passed verbatim into the Access term list. Advanced and unstable.
 	//
+	// Admission counts any non-blank entry as a selector, so a raw: [{}] term
+	// admits someone even though it carries no condition. Cloudflare rejecting
+	// such a term is a reconcile failure by design, not a silent drop.
+	//
 	// +optional
 	Raw []apiextensionsv1.JSON `json:"raw,omitempty"`
 }
@@ -162,26 +166,32 @@ type AccessRule struct {
 	// +optional
 	Decision AccessRuleDecision `json:"decision,omitempty"`
 
-	// Emails are the addresses this rule applies to.
+	// Emails are the addresses this rule applies to. Prefer Include: this field
+	// stays honored as include shorthand and is merged into the effective
+	// include.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
 	Emails []string `json:"emails,omitempty"`
 
-	// EmailDomains are the domains whose addresses this rule applies to.
+	// EmailDomains are the domains whose addresses this rule applies to. Prefer
+	// Include: this field stays honored as include shorthand and is merged into
+	// the effective include.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
 	EmailDomains []string `json:"emailDomains,omitempty"`
 
 	// Everyone selects every identity. True matches anyone; false and unset
-	// select no one.
+	// select no one. Prefer Include: this field stays honored as include
+	// shorthand and is merged into the effective include.
 	//
 	// +optional
 	Everyone *bool `json:"everyone,omitempty"`
 
 	// ServiceTokens are the Cloudflare Access service token client IDs this
-	// rule applies to.
+	// rule applies to. Prefer Include: this field stays honored as include
+	// shorthand and is merged into the effective include.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
@@ -209,52 +219,54 @@ type AccessRule struct {
 }
 
 // AccessCORS is the cross-origin policy Cloudflare Access applies to the
-// protected application. It mirrors the Cloudflare API's CORS header object.
+// protected application. It mirrors the Cloudflare API's CORS header object, and
+// its fields are camelCase like the rest of this API; the Cloudflare wire names
+// are the builder's concern.
 type AccessCORS struct {
 	// AllowedMethods are the HTTP methods a cross-origin request may use.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
-	AllowedMethods []string `json:"allowed_methods,omitempty"`
+	AllowedMethods []string `json:"allowedMethods,omitempty"`
 
 	// AllowedOrigins are the origins a cross-origin request may come from.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
-	AllowedOrigins []string `json:"allowed_origins,omitempty"`
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
 
 	// AllowedHeaders are the request headers a cross-origin request may send.
 	//
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
-	AllowedHeaders []string `json:"allowed_headers,omitempty"`
+	AllowedHeaders []string `json:"allowedHeaders,omitempty"`
 
 	// AllowAllMethods lets a cross-origin request use any HTTP method.
 	//
 	// +optional
-	AllowAllMethods bool `json:"allow_all_methods,omitempty"`
+	AllowAllMethods bool `json:"allowAllMethods,omitempty"`
 
 	// AllowAllHeaders lets a cross-origin request send any header.
 	//
 	// +optional
-	AllowAllHeaders bool `json:"allow_all_headers,omitempty"`
+	AllowAllHeaders bool `json:"allowAllHeaders,omitempty"`
 
 	// AllowAllOrigins lets any origin make a cross-origin request.
 	//
 	// +optional
-	AllowAllOrigins bool `json:"allow_all_origins,omitempty"`
+	AllowAllOrigins bool `json:"allowAllOrigins,omitempty"`
 
 	// AllowCredentials lets a cross-origin request carry credentials.
 	//
 	// +optional
-	AllowCredentials bool `json:"allow_credentials,omitempty"`
+	AllowCredentials bool `json:"allowCredentials,omitempty"`
 
 	// MaxAge is how long, in seconds, a browser may cache the preflight
 	// response.
 	//
 	// +kubebuilder:validation:Minimum=0
 	// +optional
-	MaxAge int `json:"max_age,omitempty"`
+	MaxAge int `json:"maxAge,omitempty"`
 }
 
 // ApprovalGroup is one group of approvers that can sign off on a request when
@@ -446,6 +458,10 @@ func HasRule(spec AccessPolicySpec) bool {
 // function, so a rule can never pass HasRule and then compile into a policy with
 // no include term. Flat values come before Include values, in field order, so the
 // merged order is deterministic; de-duplication is left to the builder.
+//
+// The merged slices are always fresh, so appending to them cannot write into the
+// rule's own backing arrays. The boolean pointers may still alias the rule's:
+// SelectsSomeone only reads them, and a copy would buy nothing.
 func EffectiveInclude(rule AccessRule) AccessSelectors {
 	merged := AccessSelectors{}
 	if rule.Include != nil {
@@ -491,25 +507,32 @@ func ruleAdmits(rule AccessRule) bool {
 	default:
 		return false
 	}
-	return selectsSomeone(EffectiveInclude(rule))
+	return SelectsSomeone(EffectiveInclude(rule))
 }
 
-func selectsSomeone(selectors AccessSelectors) bool {
-	return hasSelectorValue(selectors.Emails) ||
-		hasSelectorValue(selectors.EmailDomains) ||
-		isTrue(selectors.Everyone) ||
-		hasSelectorValue(selectors.ServiceTokens) ||
-		isTrue(selectors.AnyValidServiceToken) ||
-		hasSelectorValue(selectors.IPRanges) ||
-		hasSelectorValue(selectors.Countries) ||
-		hasSelectorValue(selectors.LoginMethods) ||
-		hasSelectorText(selectors.AuthMethod) ||
-		hasSelectorValue(selectors.DevicePostures) ||
-		isTrue(selectors.ValidCertificate) ||
-		hasSelectorValue(selectors.CertificateCommonNames) ||
-		hasGitHubOrg(selectors.GitHubOrgs) ||
-		hasSelectorValue(selectors.AccessGroups) ||
-		hasRawTerm(selectors.Raw)
+// SelectsSomeone reports whether sel selects at least one identity. The Access
+// builder reads it to decide whether a rule emits a policy at all, and admission
+// reads it through EffectiveInclude to decide whether a rule admits anyone, so a
+// rule that passes HasRule can never compile into an empty include list. A value
+// that is empty or whitespace-only selects nobody; a boolean selector counts only
+// when it is true; a GitHub org counts only when it names one; a raw term counts
+// when it carries any bytes.
+func SelectsSomeone(sel AccessSelectors) bool {
+	return hasSelectorValue(sel.Emails) ||
+		hasSelectorValue(sel.EmailDomains) ||
+		isTrue(sel.Everyone) ||
+		hasSelectorValue(sel.ServiceTokens) ||
+		isTrue(sel.AnyValidServiceToken) ||
+		hasSelectorValue(sel.IPRanges) ||
+		hasSelectorValue(sel.Countries) ||
+		hasSelectorValue(sel.LoginMethods) ||
+		hasSelectorText(sel.AuthMethod) ||
+		hasSelectorValue(sel.DevicePostures) ||
+		isTrue(sel.ValidCertificate) ||
+		hasSelectorValue(sel.CertificateCommonNames) ||
+		hasGitHubOrg(sel.GitHubOrgs) ||
+		hasSelectorValue(sel.AccessGroups) ||
+		hasRawTerm(sel.Raw)
 }
 
 func hasSelectorValue(values []string) bool {
