@@ -1,5 +1,39 @@
 # Design: CloudflareAccess CRD
 
+> **Superseded.** This document describes an Ingress-era design that was never
+> shipped as written. The implementation is the `AccessPolicy` CRD in
+> `apis/v1alpha1` and `AccessPolicyReconciler` in `pkg/gateway`; the operating
+> guide, whose Access section is the current description of the behaviour, is
+> [`2026-12-04-deploy-and-test.md`](../superpowers/plans/2026-12-04-deploy-and-test.md#cloudflare-access-opt-in).
+> The plan executed for this feature
+> (`docs/superpowers/plans/2026-12-04-cloudflare-access.md`) is not part of the
+> tree. Kept for history — do not implement against this document. Stale here:
+>
+> - **The API.** Group `cloudflare-tunnel-ingress-controller.strrl.dev`, kind
+>   `CloudflareAccess`, `spec.policies` (references to reusable Access Policies),
+>   `spec.allowedIdentityProviders` and `spec.autoRedirectToIdentity` none exist.
+>   The shipped object is `cfgw.dev/v1alpha1` `AccessPolicy` with `targetRefs` to
+>   **HTTPRoute** (not Ingress), `sessionDuration`, and its own `rules`.
+> - **The object model.** "One CloudflareAccess object owns exactly one
+>   application, all hostnames as public destinations, one audience" is inverted:
+>   the controller creates **one self-hosted application per served hostname**.
+> - **Who owns policy content.** "Users define reusable Access Policies elsewhere
+>   and reference them by name or ID" is not the shipped model: each rule carries
+>   `emails` / `emailDomains` / `everyone` / `serviceTokens`, and an application's
+>   policies are replaced wholesale from the spec.
+> - **Cloudflare-side identity.** Name `ctic:<tunnelName>:<namespace>/<name>` and
+>   tag `managed-by-cloudflare-tunnel-ingress-controller` are not used. Applications
+>   are named `cfgw: <hostname>` and tagged `cfgw-managed` plus
+>   `cfgw-cluster-<installation-id>`.
+> - **Conditions and finalizer.** `ResolvedRefs`, its reasons, `Conflicted`,
+>   `CloudflareError` and the `.../access-cleanup` finalizer are wrong. The shipped
+>   conditions are `Accepted` and `Programmed`; the finalizer is
+>   `cfgw.dev/finalizer`.
+> - **Packaging.** The CRD ships in the chart's `crds/` directory, not as a
+>   template with `helm.sh/resource-policy: keep`.
+> - **Invalid rules.** This document has no notion of a spec that admits nobody;
+>   the shipped controller refuses one and keeps the previous protection in place.
+
 This document specifies the CloudflareAccess custom resource and its
 controller. It is the implementation companion of ADR 0001.
 

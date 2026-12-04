@@ -224,6 +224,11 @@ func main() {
 				os.Exit(1)
 			}
 
+			if err := (&gateway.AccessPolicyReconciler{Client: mgr.GetClient(), Provisioner: provisioner}).SetupWithManager(mgr); err != nil {
+				logger.Error(err, "unable to set up accesspolicy controller")
+				os.Exit(1)
+			}
+
 			if err := mgr.Add(&gateway.OrphanSweeper{
 				Client:      mgr.GetClient(),
 				Provisioner: provisioner,

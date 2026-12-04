@@ -27,6 +27,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&GatewayClassConfigList{},
 		&RouteTable{},
 		&RouteTableList{},
+		&AccessPolicy{},
+		&AccessPolicyList{},
 	)
 	// AddToGroupVersion makes client types such as ListOptions serializable.
 	metav1.AddToGroupVersion(scheme, GroupVersion)

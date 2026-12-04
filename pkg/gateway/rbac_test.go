@@ -125,6 +125,38 @@ func TestChartShipsProxyClusterRole(t *testing.T) {
 	}
 }
 
+// The AccessPolicy reconciler writes the finalizer (a normal update) and the
+// status conditions. Read-only grants would leave every policy unclaimed and its
+// Access app unprogrammed; create and delete are deliberately NOT granted
+// because the policies are user-authored.
+func TestShippedRBACAllowsAccessPolicyReconciliation(t *testing.T) {
+	expected := map[string][]string{
+		"accesspolicies":        {"get", "list", "watch", "update", "patch"},
+		"accesspolicies/status": {"update", "patch"},
+	}
+
+	for _, path := range []string{
+		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
+		"../../hack/dev/deployment.yaml",
+		"../../hack/dev/deployment.gateway.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			for resource, verbs := range expected {
+				granted := verbsOf(t, string(body), resource)
+				for _, verb := range verbs {
+					assert.Contains(t, granted, verb, "the %s rule must grant %q", resource, verb)
+				}
+				for _, verb := range []string{"create", "delete"} {
+					assert.NotContains(t, granted, verb, "the %s rule must not grant %q", resource, verb)
+				}
+			}
+		})
+	}
+}
+
 // verbsOf returns the verbs granted on resource by the rule that names it. The
 // files are Helm templates, so they are scanned rather than parsed.
 func verbsOf(t *testing.T, body string, resource string) map[string]bool {

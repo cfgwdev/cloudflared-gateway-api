@@ -19,14 +19,20 @@ https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=[{"key":"zone
    2. `Zone:DNS:Edit`
    3. `Account:Cloudflare Tunnel:Edit`
 
-4. Review the account and zone resources covered by the token.
-5. Create the token and copy its value. Store this value under the `api-token` Secret key described below.
+4. If you intend to use the `AccessPolicy` CRD, add two more scopes to the same token. Access tag permissions are their own permission group in the token editor, listed separately from Apps and Policies, and the template above does not include either:
+   1. `Account → Access: Apps and Policies → Edit` — create, update and delete self-hosted Access applications and their policies.
+   2. `Account → Access: Tags → Edit` — list and create the ownership tags an application references. `Edit` covers list and create; Cloudflare rejects an application whose tags were never created, so both verbs are required before the first application exists.
+
+   Without the Access scopes a token still runs everything else: an installation that never creates an `AccessPolicy` never calls the Access API.
+
+5. Review the account and zone resources covered by the token.
+6. Create the token and copy its value. Store this value under the `api-token` Secret key described below.
 
 ## Secret keys
 
 | Key                      | Purpose                                                                      |
 | ------------------------ | ---------------------------------------------------------------------------- |
-| `api-token`              | Cloudflare API token with the three required permission scopes listed above. |
+| `api-token`              | Cloudflare API token with the permission scopes listed above — the three required ones, plus the two Access scopes if you use `AccessPolicy`. |
 | `cloudflare-account-id`  | Account identifier that owns the tunnel.                                     |
 | `cloudflare-tunnel-name` | Friendly tunnel name created or reused by the controller.                    |
 

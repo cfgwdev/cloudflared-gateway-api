@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -68,6 +69,11 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 		return err
 	}
 
+	liveAccessHostnames, err := s.liveAccessHostnames(ctx)
+	if err != nil {
+		return err
+	}
+
 	tunnels, err := s.Provisioner.ListTunnels(ctx)
 	if err != nil {
 		return errors.Wrap(err, "list tunnels")
@@ -88,7 +94,44 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	if err := s.Provisioner.SweepOrphanDNS(ctx, sets.List(liveHostnames)); err != nil {
 		return errors.Wrap(err, "sweep orphaned DNS records")
 	}
+	if err := s.Provisioner.SweepOrphanAccessApps(ctx, sets.List(liveAccessHostnames)); err != nil {
+		return errors.Wrap(err, "sweep orphaned Access applications")
+	}
 	return nil
+}
+
+// liveAccessHostnames returns every hostname a live AccessPolicy may still
+// protect. The set is exactly the one teardown clears, taken from
+// accessPolicyHostnames — declared hostnames plus the hostnames the targets
+// serve through a listener this controller serves, with no route-status gate, so
+// a status write that has not landed yet cannot make a live protection look
+// orphaned and open an unauthenticated window. A hostname nothing serves only
+// keeps a harmless application alive.
+//
+// Only terminating policies are excluded. A policy failing HasRule is kept: an
+// invalid edit leaves the last-known-good application in place, so sweeping its
+// hostnames would delete the protection the reconciler deliberately kept. It
+// still provisions nothing and still loses its claim, so a valid policy on the
+// same hostname takes the application over.
+func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[string], error) {
+	policies := &cfgwv1.AccessPolicyList{}
+	if err := s.List(ctx, policies); err != nil {
+		return nil, errors.Wrap(err, "list AccessPolicies")
+	}
+
+	hostnames := sets.New[string]()
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		if !policy.DeletionTimestamp.IsZero() {
+			continue
+		}
+		candidates, err := accessPolicyHostnames(ctx, s.Client, policy)
+		if err != nil {
+			return nil, err
+		}
+		hostnames.Insert(sets.List(candidates)...)
+	}
+	return hostnames, nil
 }
 
 // live returns the tunnel names and DNS hostnames of every Gateway this
