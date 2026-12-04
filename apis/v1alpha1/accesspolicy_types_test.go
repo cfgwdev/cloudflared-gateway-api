@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,39 @@ func everySelector() map[string]AccessSelectors {
 		"access-groups":            {AccessGroups: []string{"group-id"}},
 		"raw":                      {Raw: []apiextensionsv1.JSON{{Raw: []byte(`{"gateway":{"id":"g1"}}`)}}},
 	}
+}
+
+// everySelector backs both the admission and the emptiness suites, so a dimension
+// added to AccessSelectors but not to the fixture would be asserted by neither: a
+// rule using it would pass review and then fail closed at admission. Walking the
+// type makes that a red test here instead of an InvalidRules report to an operator.
+func TestEverySelectorFixtureCoversEveryAccessSelectorDimension(t *testing.T) {
+	fixture := everySelector()
+
+	coveredBy := map[string]string{}
+	for name, selector := range fixture {
+		value := reflect.ValueOf(selector)
+		fields := value.Type()
+		set := 0
+		for i := 0; i < fields.NumField(); i++ {
+			if value.Field(i).IsZero() {
+				continue
+			}
+			set++
+			field := fields.Field(i).Name
+			require.NotContainsf(t, coveredBy, field, "fixture entries %q and %q both select %s", coveredBy[field], name, field)
+			coveredBy[field] = name
+		}
+		require.Equalf(t, 1, set, "fixture entry %q must set exactly one dimension, or it proves nothing about that one", name)
+	}
+
+	selectorType := reflect.TypeOf(AccessSelectors{})
+	for i := 0; i < selectorType.NumField(); i++ {
+		field := selectorType.Field(i).Name
+		require.Containsf(t, coveredBy, field,
+			"everySelector has no entry for AccessSelectors.%s, so neither the admission nor the emptiness test covers it", field)
+	}
+	require.Len(t, coveredBy, selectorType.NumField())
 }
 
 func TestAccessPolicyRegisteredInScheme(t *testing.T) {

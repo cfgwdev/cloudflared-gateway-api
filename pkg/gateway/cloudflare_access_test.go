@@ -227,11 +227,13 @@ func TestDeleteAccessAppLeavesAForeignApplication(t *testing.T) {
 // The guard must not be a blanket refusal: an application this installation owns is
 // updated in place and its policies replaced.
 func TestEnsureAccessAppUpdatesAnOwnedApplication(t *testing.T) {
-	server := &accessAPIServer{
-		tags: AccessOwnershipTags(),
-		apps: []cloudflare.AccessApplication{accessOwnedApp("ours", "app.example.com")},
-	}
+	server := &accessAPIServer{}
 	provisioner := testAccessProvisioner(t, server)
+	// The ownership tags derive from the cluster identity the provisioner sets, so
+	// the account state is populated after it exists; a fixture built earlier would
+	// carry an empty cluster tag and read as another installation's application.
+	server.tags = AccessOwnershipTags()
+	server.apps = []cloudflare.AccessApplication{accessOwnedApp("ours", "app.example.com")}
 
 	require.NoError(t, provisioner.EnsureAccessApp(context.Background(), "app.example.com", allowEveryoneSpec()))
 
@@ -266,6 +268,8 @@ func TestEnsureAccessAppUpdateReplaysApplicationKnobs(t *testing.T) {
 	require.Equal(t, []string{"idp-1", "idp-2"}, updates[0].AllowedIdps)
 	require.Equal(t, "strict", updates[0].SameSiteCookieAttribute)
 	require.Equal(t, "ask the platform team", updates[0].CustomDenyMessage)
+	require.Nil(t, updates[0].Policies,
+		"replaceAccessPolicies owns policy lifecycle, so the update must leave the field unset, not empty")
 	require.NotContains(t, accessParamFields(t, updates[0]), "policies",
 		"replaceAccessPolicies owns policy lifecycle, so the update must carry no policies")
 }
@@ -283,6 +287,9 @@ func TestAccessAppUpdateReplaysEveryCreateField(t *testing.T) {
 
 	require.NotContains(t, accessParamFields(t, update), "policies",
 		"the update struct's policies mean 'leave them alone'; nil is the rule")
+	// NotContains alone would pass for an empty non-nil slice, which marshals to
+	// "policies":null and slips past the null-skip. Nil is the invariant.
+	require.Nil(t, update.Policies, "the update struct's policies must be nil, not an empty slice")
 	// id names the application being updated and has no create-side counterpart.
 	require.Equal(t,
 		accessParamFields(t, create, "id", "policies"),
@@ -424,11 +431,12 @@ func requireReplayedPointerFields(t *testing.T, created, updated reflect.Value) 
 // An application this installation owns is deleted, and one that is already gone is
 // a success rather than an error.
 func TestDeleteAccessAppDeletesAnOwnedApplication(t *testing.T) {
-	server := &accessAPIServer{
-		tags: AccessOwnershipTags(),
-		apps: []cloudflare.AccessApplication{accessOwnedApp("ours", "app.example.com")},
-	}
+	server := &accessAPIServer{}
 	provisioner := testAccessProvisioner(t, server)
+	// Populated after the provisioner sets the cluster identity, so the tags match
+	// this installation instead of reading as a foreign application's.
+	server.tags = AccessOwnershipTags()
+	server.apps = []cloudflare.AccessApplication{accessOwnedApp("ours", "app.example.com")}
 
 	require.NoError(t, provisioner.DeleteAccessApp(context.Background(), "app.example.com"))
 	require.Equal(t, []string{http.MethodDelete + " /accounts/acc-1/access/apps/ours"}, server.applicationWrites())

@@ -77,8 +77,8 @@ func buildAccessApp(hostname string, spec cfgwv1.AccessPolicySpec) cloudflare.Cr
 }
 
 // accessCORSHeaders maps the CRD's camelCase CORS object onto the Cloudflare wire
-// shape. A nil CORS sends nothing, which leaves Access's own cross-origin policy
-// in place.
+// shape. A nil CORS sends nothing at all: on create the application gets Access's
+// default, and on update it keeps the cross-origin policy it already has.
 func accessCORSHeaders(cors *cfgwv1.AccessCORS) *cloudflare.AccessApplicationCorsHeaders {
 	if cors == nil {
 		return nil
@@ -392,6 +392,12 @@ func accessSelectorsFrom(sel *cfgwv1.AccessSelectors, origin accessOrigin) ([]in
 		decoder.UseNumber()
 		if err := decoder.Decode(&term); err != nil {
 			return nil, fmt.Errorf("raw term %d: %w", index, err)
+		}
+		// One raw entry is one term. Decode reads a single value and leaves the
+		// rest, so {"a":1}{"b":2} would otherwise send the first and discard the
+		// remainder unseen — the one way a term could still disappear silently.
+		if decoder.More() {
+			return nil, fmt.Errorf("raw term %d: trailing data", index)
 		}
 		// null, "", 123, [] and {} all decode, and none of them names a selector.
 		// Cloudflare rejects such a term after replaceAccessPolicies has already

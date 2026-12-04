@@ -321,6 +321,24 @@ func TestFlatIncludeUnionedWithV2IncludeDedups(t *testing.T) {
 	}}})
 	require.Len(t, flag, 1)
 	require.JSONEq(t, `[{"everyone":{}}]`, jsonOf(t, flag[0].Include))
+
+	// The seam is per dimension, not a property of the four v1 lists in general:
+	// domains and service tokens collapse across it exactly as addresses do.
+	domains := buildPolicies(t, cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision:     cfgwv1.AccessDecisionAllow,
+		EmailDomains: []string{"example.com"},
+		Include:      &cfgwv1.AccessSelectors{EmailDomains: []string{"example.com"}},
+	}}})
+	require.Len(t, domains, 1)
+	require.JSONEq(t, `[{"email_domain":{"domain":"example.com"}}]`, jsonOf(t, domains[0].Include))
+
+	tokens := buildPolicies(t, cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision:      cfgwv1.AccessDecisionAllow,
+		ServiceTokens: []string{"token-id"},
+		Include:       &cfgwv1.AccessSelectors{ServiceTokens: []string{"token-id"}},
+	}}})
+	require.Len(t, tokens, 1)
+	require.JSONEq(t, `[{"service_token":{"token_id":"token-id"}}]`, jsonOf(t, tokens[0].Include))
 }
 
 // Dedup is scoped to the seam between the deprecated flat fields and include.*: a
@@ -346,6 +364,21 @@ func TestDuplicateInsideOneFlatFieldStaysTwoTerms(t *testing.T) {
 		{"service_token":{"token_id":"token-id"}},
 		{"service_token":{"token_id":"token-id"}}
 	]`, jsonOf(t, policies[0].Include))
+
+	// The rule is "a repeat inside one source survives", not "a flat field is
+	// special": a v2-only spec that names one address twice in include.emails
+	// keeps both terms, so a future same-source shortcut keyed on the flat
+	// prefix would be caught here.
+	v2Only := buildPolicies(t, cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision: cfgwv1.AccessDecisionAllow,
+		Include:  &cfgwv1.AccessSelectors{Emails: []string{"dup@x.io", "dup@x.io"}},
+	}}})
+
+	require.Len(t, v2Only, 1)
+	require.JSONEq(t, `[
+		{"email":{"email":"dup@x.io"}},
+		{"email":{"email":"dup@x.io"}}
+	]`, jsonOf(t, v2Only[0].Include))
 }
 
 // A raw term is the escape hatch for a dimension this API does not model. It
@@ -448,6 +481,36 @@ func TestAccessRawTermMustNameACondition(t *testing.T) {
 			}
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "must be a non-empty JSON object")
+			require.Nil(t, policies, "a failed build must not hand back a partial policy list")
+		})
+	}
+
+	// One term is exactly one JSON value. Decode stops after the first, so
+	// without the trailing-data check {"a":1}{"b":2} would send one term and drop
+	// the second — the only way a term could still vanish silently, and a dropped
+	// exclude term widens access.
+	for name, raw := range map[string]string{
+		"second value":     `{"a":1}{"b":2}`,
+		"trailing garbage": `{"a":1} garbage`,
+	} {
+		t.Run("converter/trailing-"+name, func(t *testing.T) {
+			terms, err := accessSelectors(&cfgwv1.AccessSelectors{
+				Raw: []apiextensionsv1.JSON{{Raw: []byte(raw)}},
+			})
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "raw term 0: trailing data")
+			require.Nil(t, terms)
+		})
+
+		t.Run("reconcile/trailing-"+name, func(t *testing.T) {
+			policies, err := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+				Decision: cfgwv1.AccessDecisionAllow,
+				Include:  &cfgwv1.AccessSelectors{Raw: []apiextensionsv1.JSON{{Raw: []byte(raw)}}},
+			}}})
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "trailing data")
 			require.Nil(t, policies, "a failed build must not hand back a partial policy list")
 		})
 	}
