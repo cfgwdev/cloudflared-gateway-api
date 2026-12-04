@@ -229,6 +229,15 @@ func (e *ForeignAccessApplicationError) Error() string {
 }
 
 func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error {
+	// The policies are shaped before anything is written. A raw term that does
+	// not parse must fail the reconcile without touching Cloudflare; creating or
+	// updating the application first would apply half a spec and could leave the
+	// hostname holding policies nobody wrote.
+	policies, err := buildAccessPolicies(spec)
+	if err != nil {
+		return errors.Wrapf(err, "build access policies for %s", hostname)
+	}
+
 	if err := p.ensureAccessTags(ctx); err != nil {
 		return err
 	}
@@ -267,7 +276,7 @@ func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname st
 		}
 	}
 
-	return p.replaceAccessPolicies(ctx, applicationID, buildAccessPolicies(spec))
+	return p.replaceAccessPolicies(ctx, applicationID, policies)
 }
 
 func (p *cloudflareProvisioner) DeleteAccessApp(ctx context.Context, hostname string) error {
