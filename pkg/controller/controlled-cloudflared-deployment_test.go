@@ -8,6 +8,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestControlledCloudflaredDeploymentBuild(t *testing.T) {
@@ -148,4 +149,48 @@ func TestControlledCloudflaredDeploymentBuildUsesConfiguredImage(t *testing.T) {
 
 	assert.Equal(t, "cloudflare/cloudflared:2026.7.0", container.Image)
 	assert.Equal(t, v1.PullAlways, container.ImagePullPolicy)
+}
+
+// The Gateway path gives every connector its own identity, so two Gateways in
+// one namespace never share a Deployment, a Secret or a selector.
+func TestControlledCloudflaredDeploymentUsesConfiguredIdentity(t *testing.T) {
+	owner := &metav1.OwnerReference{APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway", Name: "edge", UID: "gateway-uid"}
+	selector := map[string]string{"cfgw.dev/gateway-name": "edge"}
+
+	deployment := controlledCloudflaredDeployment{
+		config: CloudflaredConfig{
+			Name:            "cfgw-cloudflared-edge",
+			TokenSecretName: "cfgw-token-edge",
+			Selector:        selector,
+			Owner:           owner,
+			Replicas:        1,
+		},
+		tokenSecretVersion: "7",
+		namespace:          "team-a",
+	}.build()
+
+	assert.Equal(t, "cfgw-cloudflared-edge", deployment.Name)
+	assert.Equal(t, selector, deployment.Spec.Selector.MatchLabels)
+	assert.Equal(t, selector, deployment.Labels)
+	require.Len(t, deployment.OwnerReferences, 1)
+	assert.Equal(t, types.UID("gateway-uid"), deployment.OwnerReferences[0].UID)
+
+	require.Len(t, deployment.Spec.Template.Spec.Containers, 1)
+	container := deployment.Spec.Template.Spec.Containers[0]
+	require.NotNil(t, container.Env[0].ValueFrom.SecretKeyRef)
+	assert.Equal(t, "cfgw-token-edge", container.Env[0].ValueFrom.SecretKeyRef.Name)
+}
+
+// An empty identity keeps the pre-Gateway defaults, which is what the legacy
+// connector tests and an upgrade of an existing release rely on.
+func TestControlledCloudflaredDeploymentDefaultsWithoutIdentity(t *testing.T) {
+	deployment := controlledCloudflaredDeployment{
+		config:    CloudflaredConfig{Replicas: 1},
+		namespace: "default",
+	}.build()
+
+	assert.Equal(t, connectorAppName, deployment.Name)
+	assert.Equal(t, connectorLabels(), deployment.Spec.Selector.MatchLabels)
+	container := deployment.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, tunnelTokenSecretName, container.Env[0].ValueFrom.SecretKeyRef.Name)
 }

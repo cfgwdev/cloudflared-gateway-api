@@ -7,6 +7,7 @@ import (
 
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestRenderDNSComment(t *testing.T) {
@@ -218,4 +219,30 @@ func Test_sortIngressRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The per-Gateway tunnel carries exactly one catch-all rule plus the 404
+// fallback, so route churn never touches the tunnel configuration.
+func TestCatchAllIngressRules(t *testing.T) {
+	rules := catchAllIngressRules("http://cfgw-proxy-edge.default.svc.cluster.local:8080")
+
+	assert.Equal(t, []cloudflare.UnvalidatedIngressRule{
+		{Service: "http://cfgw-proxy-edge.default.svc.cluster.local:8080"},
+		{Service: "http_status:404"},
+	}, rules)
+	assert.Equal(t, "", rules[0].Hostname, "a catch-all matches every hostname")
+}
+
+func TestTunnelIDFromTunnels(t *testing.T) {
+	tunnels := []cloudflare.Tunnel{
+		{ID: "id-a", Name: "cfgw-gw-ns-a"},
+		{ID: "id-b", Name: "cfgw-gw-ns-b"},
+	}
+
+	id, found := tunnelIDFromTunnels(tunnels, "cfgw-gw-ns-b")
+	assert.True(t, found)
+	assert.Equal(t, "id-b", id)
+
+	_, found = tunnelIDFromTunnels(tunnels, "cfgw-gw-ns-gone")
+	assert.False(t, found)
 }

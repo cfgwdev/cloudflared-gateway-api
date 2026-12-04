@@ -12,6 +12,18 @@ type GatewayClassConfigSpec struct {
 	//
 	// +kubebuilder:validation:MinLength=1
 	BaseDomain string `json:"baseDomain"`
+
+	// ProxyImage overrides the data-plane proxy image for the Gateways of the
+	// referring GatewayClass. Empty uses the controller default.
+	//
+	// +optional
+	ProxyImage string `json:"proxyImage,omitempty"`
+
+	// ProxyReplicas overrides the replica count of the data-plane proxy. Unset
+	// uses the controller default.
+	//
+	// +optional
+	ProxyReplicas *int32 `json:"proxyReplicas,omitempty"`
 }
 
 // GatewayClassConfig holds controller-specific configuration. It is cluster

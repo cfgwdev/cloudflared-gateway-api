@@ -37,6 +37,17 @@ func connectorLabels() map[string]string {
 // CloudflaredConfig carries the fully resolved settings for the managed
 // cloudflared connector deployment, configuration parsing stays in main.
 type CloudflaredConfig struct {
+	// Name is the name of the connector Deployment and the "app" label value.
+	// Empty keeps the pre-Gateway constant, so an existing release upgrades in
+	// place.
+	Name string
+	// TokenSecretName is the name of the Secret holding the tunnel token. Empty
+	// keeps the pre-Gateway constant.
+	TokenSecretName string
+	// Selector is the immutable label set identifying this connector, used for
+	// the Deployment selector and for finding it again. Empty keeps the
+	// pre-Gateway constants.
+	Selector        map[string]string
 	Image           string
 	ImagePullPolicy string
 	Replicas        int32
@@ -83,15 +94,14 @@ func hasOwnerReference(refs []metav1.OwnerReference, owner *metav1.OwnerReferenc
 // adoptConnectorResources appends the owner reference to connector resources
 // created by older controller versions. It only talks to the Kubernetes API,
 // so adoption succeeds even while Cloudflare is unreachable.
-func adoptConnectorResources(ctx context.Context, kubeClient client.Client, namespace string, owner *metav1.OwnerReference) error {
+func adoptConnectorResources(ctx context.Context, kubeClient client.Client, namespace string, config CloudflaredConfig) error {
 	logger := log.FromContext(ctx)
+	owner := config.Owner
 
 	list := appsv1.DeploymentList{}
 	err := kubeClient.List(ctx, &list, &client.ListOptions{
-		Namespace: namespace,
-		LabelSelector: labels.SelectorFromSet(labels.Set{
-			connectorManagedByLabelKey: connectorAppName,
-		}),
+		Namespace:     namespace,
+		LabelSelector: labels.SelectorFromSet(labels.Set(config.labels())),
 	})
 	if err != nil {
 		return errors.Wrapf(err, "list controlled-cloudflared-connector in namespace %s", namespace)
@@ -109,7 +119,7 @@ func adoptConnectorResources(ctx context.Context, kubeClient client.Client, name
 	}
 
 	secret := &v1.Secret{}
-	err = kubeClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: tunnelTokenSecretName}, secret)
+	err = kubeClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: config.tokenSecretName()}, secret)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -121,7 +131,7 @@ func adoptConnectorResources(ctx context.Context, kubeClient client.Client, name
 		if err := kubeClient.Update(ctx, secret); err != nil {
 			return errors.Wrap(err, "adopt tunnel token secret")
 		}
-		logger.Info("adopted tunnel token secret", "namespace", namespace, "name", tunnelTokenSecretName)
+		logger.Info("adopted tunnel token secret", "namespace", namespace, "name", config.tokenSecretName())
 	}
 	return nil
 }
@@ -133,32 +143,43 @@ func CreateOrUpdateControlledCloudflared(
 	namespace string,
 	config CloudflaredConfig,
 ) error {
-	logger := log.FromContext(ctx)
-
-	// adopt pre-existing resources before any external call, lifecycle
-	// ownership must not depend on Cloudflare availability
-	if config.Owner != nil {
-		if err := adoptConnectorResources(ctx, kubeClient, namespace, config.Owner); err != nil {
-			return errors.Wrap(err, "adopt connector resources")
-		}
-	}
-
 	token, err := tunnelClient.FetchTunnelToken(ctx)
 	if err != nil {
 		return errors.Wrap(err, "fetch tunnel token")
 	}
 
-	tokenSecretVersion, err := createOrUpdateTunnelTokenSecret(ctx, kubeClient, namespace, token, config.Owner)
+	return CreateOrUpdateCloudflaredWithToken(ctx, kubeClient, namespace, token, config)
+}
+
+// CreateOrUpdateCloudflaredWithToken reconciles the connector Deployment and its
+// token Secret from an already fetched token, which is what the per-Gateway
+// provisioner has: it obtains the token through the Cloudflare seam it owns.
+func CreateOrUpdateCloudflaredWithToken(
+	ctx context.Context,
+	kubeClient client.Client,
+	namespace string,
+	token string,
+	config CloudflaredConfig,
+) error {
+	logger := log.FromContext(ctx)
+
+	// adopt pre-existing resources before any external call, lifecycle
+	// ownership must not depend on Cloudflare availability
+	if config.Owner != nil {
+		if err := adoptConnectorResources(ctx, kubeClient, namespace, config); err != nil {
+			return errors.Wrap(err, "adopt connector resources")
+		}
+	}
+
+	tokenSecretVersion, err := createOrUpdateTunnelTokenSecret(ctx, kubeClient, namespace, token, config)
 	if err != nil {
 		return errors.Wrap(err, "create or update tunnel token secret")
 	}
 
 	list := appsv1.DeploymentList{}
 	err = kubeClient.List(ctx, &list, &client.ListOptions{
-		Namespace: namespace,
-		LabelSelector: labels.SelectorFromSet(labels.Set{
-			connectorManagedByLabelKey: connectorAppName,
-		}),
+		Namespace:     namespace,
+		LabelSelector: labels.SelectorFromSet(labels.Set(config.labels())),
 	})
 	if err != nil {
 		return errors.Wrapf(err, "list controlled-cloudflared-connector in namespace %s", namespace)
@@ -213,7 +234,7 @@ func CreateOrUpdateControlledCloudflared(
 			if err != nil {
 				return errors.Wrap(err, "update controlled-cloudflared-connector deployment")
 			}
-			logger.Info("Updated controlled-cloudflared-connector deployment", "namespace", namespace)
+			logger.Info("Updated controlled-cloudflared-connector deployment", "namespace", namespace, "name", existingDeployment.Name)
 		}
 
 		return nil
@@ -228,7 +249,7 @@ func CreateOrUpdateControlledCloudflared(
 	if err != nil {
 		return errors.Wrap(err, "create controlled-cloudflared-connector deployment")
 	}
-	logger.Info("Created controlled-cloudflared-connector deployment", "namespace", namespace)
+	logger.Info("Created controlled-cloudflared-connector deployment", "namespace", namespace, "name", deployment.Name)
 	return nil
 }
 
@@ -237,30 +258,28 @@ func createOrUpdateTunnelTokenSecret(
 	kubeClient client.Client,
 	namespace string,
 	token string,
-	owner *metav1.OwnerReference,
+	config CloudflaredConfig,
 ) (string, error) {
 	logger := log.FromContext(ctx)
 
 	existingSecret := &v1.Secret{}
 	err := kubeClient.Get(ctx, client.ObjectKey{
 		Namespace: namespace,
-		Name:      tunnelTokenSecretName,
+		Name:      config.tokenSecretName(),
 	}, existingSecret)
 
 	desiredSecret := &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tunnelTokenSecretName,
+			Name:      config.tokenSecretName(),
 			Namespace: namespace,
-			Labels: map[string]string{
-				connectorManagedByLabelKey: connectorAppName,
-			},
+			Labels:    config.labels(),
 		},
 		StringData: map[string]string{
 			tunnelTokenSecretKey: token,
 		},
 	}
-	if owner != nil {
-		desiredSecret.OwnerReferences = []metav1.OwnerReference{*owner}
+	if config.Owner != nil {
+		desiredSecret.OwnerReferences = []metav1.OwnerReference{*config.Owner}
 	}
 
 	if err != nil {
@@ -271,7 +290,7 @@ func createOrUpdateTunnelTokenSecret(
 		if err != nil {
 			return "", errors.Wrap(err, "create tunnel token secret")
 		}
-		logger.Info("Created tunnel token secret", "namespace", namespace)
+		logger.Info("Created tunnel token secret", "namespace", namespace, "name", desiredSecret.Name)
 		return desiredSecret.ResourceVersion, nil
 	}
 
@@ -284,7 +303,7 @@ func createOrUpdateTunnelTokenSecret(
 	if err != nil {
 		return "", errors.Wrap(err, "update tunnel token secret")
 	}
-	logger.Info("Updated tunnel token secret", "namespace", namespace)
+	logger.Info("Updated tunnel token secret", "namespace", namespace, "name", existingSecret.Name)
 	return existingSecret.ResourceVersion, nil
 }
 
@@ -311,4 +330,29 @@ func buildCloudflaredCommand(protocol string, extraArgs []string) []string {
 	command = append(command, "--metrics", "0.0.0.0:44483", "run")
 
 	return command
+}
+
+// deploymentName is the name of the connector Deployment.
+func (c CloudflaredConfig) deploymentName() string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return connectorAppName
+}
+
+// tokenSecretName is the name of the Secret holding the tunnel token.
+func (c CloudflaredConfig) tokenSecretName() string {
+	if c.TokenSecretName != "" {
+		return c.TokenSecretName
+	}
+	return tunnelTokenSecretName
+}
+
+// labels is the immutable label set of this connector, which is also its
+// Deployment selector.
+func (c CloudflaredConfig) labels() map[string]string {
+	if len(c.Selector) > 0 {
+		return c.Selector
+	}
+	return connectorLabels()
 }

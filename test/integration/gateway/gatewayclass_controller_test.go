@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -259,6 +260,10 @@ func startTestManager(t *testing.T, setups ...func(manager.Manager) error) {
 		Scheme:                 testScheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
+		// Controller names are unique per process, not per manager: several tests
+		// build a manager with a controller of the same name, which the default
+		// validation rejects with an error that reads as unrelated to the test.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	require.NoError(t, err)
 	for _, setup := range setups {
@@ -269,7 +274,25 @@ func startTestManager(t *testing.T, setups ...func(manager.Manager) error) {
 	go func() {
 		managerErr <- mgr.Start(ctx)
 	}()
-	require.True(t, mgr.GetCache().WaitForCacheSync(ctx), "manager cache did not sync")
+
+	// Wait on the cache, the manager's own failure, and a deadline together: an
+	// unread manager error used to surface only as a package timeout with no
+	// diagnostic once a controller failed to start.
+	syncCtx, syncCancel := context.WithTimeout(ctx, waitTimeout)
+	defer syncCancel()
+	synced := make(chan bool, 1)
+	go func() {
+		synced <- mgr.GetCache().WaitForCacheSync(syncCtx)
+	}()
+	select {
+	case ok := <-synced:
+		require.True(t, ok, "manager cache did not sync")
+	case err := <-managerErr:
+		managerErr <- err
+		t.Fatalf("manager failed before the cache synced: %v", err)
+	case <-syncCtx.Done():
+		t.Fatalf("manager cache did not sync within %s", waitTimeout)
+	}
 
 	t.Cleanup(func() {
 		cancel()

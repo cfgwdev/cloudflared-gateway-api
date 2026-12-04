@@ -207,28 +207,9 @@ func (t *TunnelClient) updateDNSCNAMERecord(ctx context.Context, exposures []exp
 }
 
 func (t *TunnelClient) updateDNSCNAMERecordForZone(ctx context.Context, exposures []exposure.Exposure, zone cloudflare.Zone) error {
-	cnameDnsRecords, _, err := t.cfClient.ListDNSRecords(ctx, cloudflare.ResourceIdentifier(zone.ID), cloudflare.ListDNSRecordsParams{
-		Type: "CNAME",
-	})
+	cnameDnsRecords, txtDnsRecords, err := t.listZoneRecords(ctx, zone)
 	if err != nil {
-		metrics.CloudflareAPIErrors.WithLabelValues("list_dns_records").Inc()
-		return errors.Wrapf(err, "list CNAME records for zone %s", zone.Name)
-	}
-
-	allTxtDnsRecords, _, err := t.cfClient.ListDNSRecords(ctx, cloudflare.ResourceIdentifier(zone.ID), cloudflare.ListDNSRecordsParams{
-		Type: "TXT",
-	})
-	if err != nil {
-		metrics.CloudflareAPIErrors.WithLabelValues("list_dns_records").Inc()
-		return errors.Wrapf(err, "list TXT records for zone %s", zone.Name)
-	}
-
-	// Filter to only include TXT records managed by this controller
-	var txtDnsRecords []cloudflare.DNSRecord
-	for _, record := range allTxtDnsRecords {
-		if strings.HasPrefix(record.Name, ManagedRecordTXTPrefix+".") {
-			txtDnsRecords = append(txtDnsRecords, record)
-		}
+		return err
 	}
 
 	toCreate, toUpdate, toDelete, err := syncDNSRecord(t.logger, exposures, cnameDnsRecords, txtDnsRecords, t.tunnelId, t.tunnelName)
@@ -356,4 +337,175 @@ func sortIngressRules(a, b cloudflare.UnvalidatedIngressRule) int {
 	// lexical fallback keeps the comparator a total order, the rule list
 	// must be deterministic or reconciles would push spurious updates
 	return strings.Compare(a.Path, b.Path)
+}
+
+// catchAllIngressRules is the whole tunnel configuration of a per-Gateway
+// tunnel: every hostname goes to the data-plane proxy, and anything the proxy
+// cannot match is answered by the trailing 404. Routing lives in the proxy, so
+// route churn never rewrites this.
+func catchAllIngressRules(proxyTarget string) []cloudflare.UnvalidatedIngressRule {
+	return []cloudflare.UnvalidatedIngressRule{
+		{Service: proxyTarget},
+		{Service: "http_status:404"},
+	}
+}
+
+// SetCatchAll points the whole tunnel at proxyTarget. The update is skipped when
+// the stored configuration already matches, so repeated reconciles do not thrash
+// the Cloudflare API.
+func (t *TunnelClient) SetCatchAll(ctx context.Context, proxyTarget string) error {
+	rules := catchAllIngressRules(proxyTarget)
+
+	current, err := t.cfClient.GetTunnelConfiguration(ctx, cloudflare.ResourceIdentifier(t.accountId), t.tunnelId)
+	if err != nil {
+		metrics.CloudflareAPIErrors.WithLabelValues("get_tunnel_configuration").Inc()
+		return errors.Wrap(err, "get cloudflare tunnel config")
+	}
+
+	if reflect.DeepEqual(current.Config.Ingress, rules) {
+		t.logger.Info("cloudflare tunnel config unchanged, skipping update")
+		return nil
+	}
+
+	_, err = t.cfClient.UpdateTunnelConfiguration(ctx,
+		cloudflare.ResourceIdentifier(t.accountId),
+		cloudflare.TunnelConfigurationParams{
+			TunnelID: t.tunnelId,
+			Config: cloudflare.TunnelConfiguration{
+				Ingress: rules,
+			},
+		},
+	)
+	if err != nil {
+		metrics.CloudflareAPIErrors.WithLabelValues("update_tunnel_configuration").Inc()
+		return errors.Wrap(err, "update cloudflare tunnel config")
+	}
+	return nil
+}
+
+// SyncDNS creates or updates the proxied record and the ownership TXT record of
+// every exposure hostname, and deletes the records of hostnames that are no
+// longer exposed.
+func (t *TunnelClient) SyncDNS(ctx context.Context, exposures []exposure.Exposure) error {
+	if err := t.updateDNSCNAMERecord(ctx, exposures); err != nil {
+		return errors.Wrap(err, "update DNS CNAME record")
+	}
+	metrics.ManagedExposures.Set(float64(len(exposure.Active(exposures))))
+	metrics.LastSuccessfulSyncTimestamp.Set(float64(time.Now().Unix()))
+	return nil
+}
+
+// DeleteDNS removes the records of the given hostnames, but only the ones this
+// controller owns: a record counts as owned when its ownership TXT names this
+// tunnel. Hostnames in a zone this account does not manage are skipped, and a
+// missing record is not an error.
+func (t *TunnelClient) DeleteDNS(ctx context.Context, hostnames []string) error {
+	if len(hostnames) == 0 {
+		return nil
+	}
+
+	zones, err := t.cfClient.ListZones(ctx)
+	if err != nil {
+		metrics.CloudflareAPIErrors.WithLabelValues("list_zones").Inc()
+		return errors.Wrap(err, "list cloudflare zones")
+	}
+
+	zoneNames := make([]string, 0, len(zones))
+	for _, zone := range zones {
+		zoneNames = append(zoneNames, zone.Name)
+	}
+
+	hostnamesByZone := make(map[string][]string)
+	for _, hostname := range hostnames {
+		ok, zone := zoneBelongedByExposure(exposure.Exposure{Hostname: hostname}, zoneNames)
+		if !ok {
+			t.logger.Info("hostname is not in a managed zone, nothing to delete", "hostname", hostname)
+			continue
+		}
+		hostnamesByZone[zone] = append(hostnamesByZone[zone], hostname)
+	}
+
+	for zoneName, names := range hostnamesByZone {
+		ok, zone := findZoneByName(zoneName, zones)
+		if !ok {
+			return errors.Errorf("zone %s not found", zoneName)
+		}
+		if err := t.deleteDNSRecordsForZone(ctx, names, zone); err != nil {
+			return errors.Wrapf(err, "delete DNS records for zone %s", zoneName)
+		}
+	}
+	return nil
+}
+
+func (t *TunnelClient) deleteDNSRecordsForZone(ctx context.Context, hostnames []string, zone cloudflare.Zone) error {
+	cnameRecords, txtRecords, err := t.listZoneRecords(ctx, zone)
+	if err != nil {
+		return err
+	}
+
+	wanted := make(map[string]bool, len(hostnames))
+	for _, hostname := range hostnames {
+		wanted[hostname] = true
+	}
+
+	var ownedCNAMEs []cloudflare.DNSRecord
+	for _, record := range cnameRecords {
+		if wanted[record.Name] {
+			ownedCNAMEs = append(ownedCNAMEs, record)
+		}
+	}
+	var ownedTXTs []cloudflare.DNSRecord
+	for _, record := range txtRecords {
+		for _, hostname := range hostnames {
+			if record.Name == managedTXTRecordName(hostname) {
+				ownedTXTs = append(ownedTXTs, record)
+			}
+		}
+	}
+
+	// An empty exposure list turns the tested sync into a pure delete planner:
+	// it only proposes deletions for records whose ownership TXT matches this
+	// tunnel, which is what keeps a teardown from removing someone else's record.
+	_, _, toDelete, err := syncDNSRecord(t.logger, nil, ownedCNAMEs, ownedTXTs, t.tunnelId, t.tunnelName)
+	if err != nil {
+		return errors.Wrap(err, "plan DNS record deletions")
+	}
+
+	for _, item := range toDelete {
+		t.logger.Info("delete DNS record", "id", item.OldRecord.ID, "type", item.OldRecord.Type, "hostname", item.OldRecord.Name)
+		if err := t.cfClient.DeleteDNSRecord(ctx, cloudflare.ResourceIdentifier(zone.ID), item.OldRecord.ID); err != nil {
+			metrics.CloudflareAPIErrors.WithLabelValues("delete_dns_record").Inc()
+			return errors.Wrapf(err, "delete DNS record for zone %s, hostname %s", zone.Name, item.OldRecord.Name)
+		}
+		metrics.DNSRecordOperations.WithLabelValues("delete", item.OldRecord.Type).Inc()
+	}
+	return nil
+}
+
+// listZoneRecords returns the CNAME records of zone and the TXT records this
+// controller owns, which is the pair every DNS decision is made from.
+func (t *TunnelClient) listZoneRecords(ctx context.Context, zone cloudflare.Zone) ([]cloudflare.DNSRecord, []cloudflare.DNSRecord, error) {
+	cnameRecords, _, err := t.cfClient.ListDNSRecords(ctx, cloudflare.ResourceIdentifier(zone.ID), cloudflare.ListDNSRecordsParams{
+		Type: "CNAME",
+	})
+	if err != nil {
+		metrics.CloudflareAPIErrors.WithLabelValues("list_dns_records").Inc()
+		return nil, nil, errors.Wrapf(err, "list CNAME records for zone %s", zone.Name)
+	}
+
+	allTXTRecords, _, err := t.cfClient.ListDNSRecords(ctx, cloudflare.ResourceIdentifier(zone.ID), cloudflare.ListDNSRecordsParams{
+		Type: "TXT",
+	})
+	if err != nil {
+		metrics.CloudflareAPIErrors.WithLabelValues("list_dns_records").Inc()
+		return nil, nil, errors.Wrapf(err, "list TXT records for zone %s", zone.Name)
+	}
+
+	var txtRecords []cloudflare.DNSRecord
+	for _, record := range allTXTRecords {
+		if strings.HasPrefix(record.Name, ManagedRecordTXTPrefix+".") {
+			txtRecords = append(txtRecords, record)
+		}
+	}
+	return cnameRecords, txtRecords, nil
 }

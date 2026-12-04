@@ -7,14 +7,21 @@ import (
 	"strings"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/coverage"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
+	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/stdr"
+	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -39,6 +46,8 @@ type rootCmdFlags struct {
 	clusterDomain               string
 	leaderElect                 bool
 	dnsCommentTemplate          string
+	proxyImage                  string
+	proxyReplicas               int32
 	metricsBindAddress          string
 	healthProbeBindAddress      string
 }
@@ -73,6 +82,8 @@ func main() {
 		cloudflaredReplicaCount:    1,
 		clusterDomain:              "cluster.local",
 		dnsCommentTemplate:         "managed by cloudflare-tunnel-ingress-controller, tunnel [{{.TunnelName}}]",
+		proxyImage:                 "ghcr.io/cfgwdev/cfgw-proxy:dev",
+		proxyReplicas:              1,
 		metricsBindAddress:         ":9090",
 		healthProbeBindAddress:     ":8081",
 	}
@@ -95,6 +106,8 @@ func main() {
 			options.clusterDomain = viper.GetString("cluster-domain")
 			options.leaderElect = viper.GetBool("leader-elect")
 			options.dnsCommentTemplate = viper.GetString("dns-comment-template")
+			options.proxyImage = viper.GetString("proxy-image")
+			options.proxyReplicas = viper.GetInt32("proxy-replicas")
 			options.metricsBindAddress = viper.GetString("metrics-bind-address")
 			options.healthProbeBindAddress = viper.GetString("health-probe-bind-address")
 
@@ -145,7 +158,62 @@ func main() {
 				os.Exit(1)
 			}
 
-			logger.Info("gatewayclass controller registered, starting manager")
+			// Without credentials the controller can accept GatewayClasses but
+			// provision nothing, which reads as a healthy install until a user
+			// wonders why no Gateway ever programs. Refuse to start instead.
+			if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
+				logger.Error(nil, "cloudflare-api-token and cloudflare-account-id are required to provision Gateways")
+				os.Exit(1)
+			}
+
+			cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
+			if err != nil {
+				logger.Error(err, "unable to build cloudflare client")
+				os.Exit(1)
+			}
+
+			customization, customizationHash, err := controller.LoadCloudflaredDeploymentConfig(options.cloudflaredDeploymentConfig)
+			if err != nil {
+				logger.Error(err, "unable to load cloudflared deployment config")
+				os.Exit(1)
+			}
+
+			identity, err := clusterIdentity(mgr.GetAPIReader())
+			if err != nil {
+				logger.Error(err, "unable to determine the cluster identity used in remote names")
+				os.Exit(1)
+			}
+			gateway.SetClusterIdentity(identity)
+
+			provisioner := gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
+
+			if err := (&gateway.GatewayReconciler{
+				Client:                       mgr.GetClient(),
+				Provisioner:                  provisioner,
+				ClusterDomain:                options.clusterDomain,
+				DefaultProxyImage:            options.proxyImage,
+				DefaultProxyReplicas:         options.proxyReplicas,
+				CloudflaredImage:             options.cloudflaredImage,
+				CloudflaredImagePullPolicy:   options.cloudflaredImagePullPolicy,
+				CloudflaredProtocol:          options.cloudflaredProtocol,
+				CloudflaredExtraArgs:         options.cloudflaredExtraArgs,
+				CloudflaredReplicas:          options.cloudflaredReplicaCount,
+				CloudflaredCustomization:     customization,
+				CloudflaredCustomizationHash: customizationHash,
+			}).SetupWithManager(mgr); err != nil {
+				logger.Error(err, "unable to set up gateway controller")
+				os.Exit(1)
+			}
+
+			if err := mgr.Add(&gateway.OrphanSweeper{
+				Client:      mgr.GetClient(),
+				Provisioner: provisioner,
+			}); err != nil {
+				logger.Error(err, "unable to add orphan sweeper")
+				os.Exit(1)
+			}
+
+			logger.Info("controllers registered, starting manager")
 
 			// controller-runtime manager would graceful shutdown with signal by itself, no need to provide context
 			return mgr.Start(context.Background())
@@ -168,6 +236,8 @@ func main() {
 	rootCommand.PersistentFlags().StringVar(&options.metricsBindAddress, "metrics-bind-address", options.metricsBindAddress, "address for the metrics endpoint, set to 0 to disable")
 	rootCommand.PersistentFlags().StringVar(&options.healthProbeBindAddress, "health-probe-bind-address", options.healthProbeBindAddress, "address for the healthz/readyz endpoints, set to 0 to disable")
 	rootCommand.PersistentFlags().StringVar(&options.dnsCommentTemplate, "dns-comment-template", options.dnsCommentTemplate, "Go template for DNS record comments. Available variables: {{.TunnelName}}, {{.TunnelId}}, {{.Hostname}}. Set to empty string to disable. Note: Cloudflare limits comment length by plan (Free: 100, Pro/Biz/Ent: 500 chars). See https://developers.cloudflare.com/dns/manage-dns-records/reference/record-attributes/")
+	rootCommand.PersistentFlags().StringVar(&options.proxyImage, "proxy-image", options.proxyImage, "container image for the per-Gateway data plane proxy")
+	rootCommand.PersistentFlags().Int32Var(&options.proxyReplicas, "proxy-replicas", options.proxyReplicas, "replica count for the per-Gateway data plane proxy, overridden per GatewayClass by GatewayClassConfig")
 
 	viper.AutomaticEnv()
 	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
@@ -179,4 +249,16 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+}
+
+// clusterIdentity names this installation in remote state. The kube-system
+// namespace UID is unique per cluster, stable for its lifetime and needs no
+// configuration; the tag derived from it is what stops two clusters sharing one
+// Cloudflare account from sweeping each other's tunnels.
+func clusterIdentity(reader client.Reader) (string, error) {
+	namespace := &corev1.Namespace{}
+	if err := reader.Get(context.Background(), types.NamespacedName{Name: metav1.NamespaceSystem}, namespace); err != nil {
+		return "", errors.Wrap(err, "read the kube-system namespace")
+	}
+	return string(namespace.UID), nil
 }
