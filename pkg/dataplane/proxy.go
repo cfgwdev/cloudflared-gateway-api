@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -11,6 +12,9 @@ import (
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 )
+
+// backendFiltersKey carries the chosen backend's filters to ModifyResponse.
+type backendFiltersKey struct{}
 
 // requestInfo is what the edge told us about the original request. The
 // cloudflared hop is plain HTTP inside the cluster, so without this the proxy
@@ -27,11 +31,25 @@ type requestInfoKey struct{}
 type Handler struct {
 	store     *Store
 	transport http.RoundTripper
+	log       *slog.Logger
 }
 
 // NewHandler returns a handler serving the tables of store.
 func NewHandler(store *Store) *Handler {
-	return &Handler{store: store, transport: http.DefaultTransport}
+	return &Handler{store: store, transport: http.DefaultTransport, log: slog.Default()}
+}
+
+// WithLogger overrides where backend failures are reported.
+func (h *Handler) WithLogger(logger *slog.Logger) *Handler {
+	h.log = logger
+	return h
+}
+
+func (h *Handler) logger() *slog.Logger {
+	if h.log != nil {
+		return h.log
+	}
+	return slog.Default()
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +60,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	info := requestInfo{scheme: requestScheme(r), host: requestHost(r), port: requestPort(r)}
 	r = r.WithContext(context.WithValue(r.Context(), requestInfoKey{}, info))
 
-	rule, ok := table.Match(info.host, r.URL.Path, r.Method, r.Header, r.URL.Query())
+	// The escaped form is matched so an encoded spelling cannot reach a path rule
+	// written for the decoded path.
+	rule, ok := table.Match(info.host, r.URL.EscapedPath(), r.Method, r.Header, r.URL.Query())
 	if !ok {
 		http.Error(w, "no route for this host", http.StatusNotFound)
 		return
@@ -60,17 +80,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, ok := pickBackend(rule)
+	backend, ok := pickBackend(rule)
 	if !ok {
 		http.Error(w, "no backend available for this route", http.StatusServiceUnavailable)
 		return
 	}
 
-	h.proxyTo(w, r, target, rule.Filters)
+	// A backendRef's own filters apply only when that backend is the one chosen.
+	if backend.Filters != nil {
+		r = r.WithContext(context.WithValue(r.Context(), backendFiltersKey{}, *backend.Filters))
+		backendRedirect, err := ApplyRequestFilters(r, &cfgwv1.CompiledRule{Filters: *backend.Filters})
+		if err != nil {
+			http.Error(w, "invalid backend filter", http.StatusInternalServerError)
+			return
+		}
+		if backendRedirect != nil {
+			backendRedirect.write(w)
+			return
+		}
+	}
+
+	h.proxyTo(w, r, backend, rule.Filters)
 }
 
-func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string, filters cfgwv1.CompiledFilters) {
-	destination, err := url.Parse(target)
+func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, backend *cfgwv1.CompiledBackend, ruleFilters cfgwv1.CompiledFilters) {
+	destination, err := url.Parse(backend.Target)
 	if err != nil {
 		http.Error(w, "invalid backend target", http.StatusBadGateway)
 		return
@@ -82,8 +116,10 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string,
 			request.SetURL(destination)
 			request.SetXForwarded()
 			request.Out.Host = request.In.Host
-			// SetXForwarded derives proto and port from the in-cluster hop; the
-			// client's own values are what a backend needs.
+			// The client's own values are what a backend needs, and SetXForwarded
+			// derived them from the in-cluster hop. A Forwarded header the client
+			// sent is dropped: this proxy is the only forwarder in the path.
+			request.Out.Header.Del("Forwarded")
 			if info := requestInfoFrom(request.In); info.scheme != "" {
 				request.Out.Header.Set("X-Forwarded-Proto", info.scheme)
 				request.Out.Header.Set("X-Forwarded-Host", info.host)
@@ -91,23 +127,32 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string,
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
-			ApplyResponseFilters(response, filters)
+			// The rule's filters run for every backend; the chosen backend's own
+			// filters run after them, which is the order Gateway API defines.
+			ApplyResponseFilters(response, ruleFilters)
+			ApplyResponseFilters(response, backendFilters(r))
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, request *http.Request, err error) {
+			h.logger().Error("backend request failed",
+				"backend", backend.Target, "host", request.Host, "path", request.URL.Path, "error", err)
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 		},
 	}
 	proxy.ServeHTTP(w, r)
 }
 
-// requestHost recovers the hostname the client asked for. cloudflared forwards the
-// original Host, but an edge header is preferred when present so a proxy behind
-// another hop still sees the public name.
+// backendFilters reads the chosen backend's filters off the request context, so the
+// response path applies the same set the request path did.
+func backendFilters(r *http.Request) cfgwv1.CompiledFilters {
+	filters, _ := r.Context().Value(backendFiltersKey{}).(cfgwv1.CompiledFilters)
+	return filters
+}
+
+// requestHost recovers the hostname the client asked for. It comes from the
+// request line only: a client-supplied X-Forwarded-Host must never decide the
+// route, or any hostname published on a Gateway could reach any other one.
 func requestHost(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
-		return stripPort(forwarded)
-	}
 	return stripPort(r.Host)
 }
 
@@ -132,10 +177,10 @@ func requestScheme(r *http.Request) string {
 	return "http"
 }
 
+// requestPort follows the scheme the edge reported. A request's own
+// X-Forwarded-Port is not consulted, because it would let a client choose the port
+// a redirect advertises.
 func requestPort(r *http.Request) string {
-	if port := r.Header.Get("X-Forwarded-Port"); port != "" {
-		return firstValue(port)
-	}
 	switch requestScheme(r) {
 	case "https":
 		return "443"

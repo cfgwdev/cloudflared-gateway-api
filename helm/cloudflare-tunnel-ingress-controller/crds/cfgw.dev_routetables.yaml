@@ -63,6 +63,116 @@ spec:
                         description: CompiledBackend is one target of a rule. Weight
                           0 means never selected.
                         properties:
+                          filters:
+                            description: |-
+                              Filters apply only when this backend is the one selected, which is what
+                              Gateway API's per-backendRef filters mean.
+                            properties:
+                              requestHeaderModifier:
+                                description: CompiledHeaderModifier sets, adds and
+                                  removes headers, in that order.
+                                properties:
+                                  add:
+                                    items:
+                                      description: CompiledHeader is one header name/value
+                                        pair.
+                                      properties:
+                                        name:
+                                          type: string
+                                        value:
+                                          type: string
+                                      required:
+                                      - name
+                                      - value
+                                      type: object
+                                    type: array
+                                  remove:
+                                    items:
+                                      type: string
+                                    type: array
+                                  set:
+                                    items:
+                                      description: CompiledHeader is one header name/value
+                                        pair.
+                                      properties:
+                                        name:
+                                          type: string
+                                        value:
+                                          type: string
+                                      required:
+                                      - name
+                                      - value
+                                      type: object
+                                    type: array
+                                type: object
+                              requestRedirect:
+                                description: CompiledRedirect answers the request
+                                  with a redirect instead of proxying it.
+                                properties:
+                                  hostname:
+                                    type: string
+                                  port:
+                                    format: int32
+                                    type: integer
+                                  replaceFullPath:
+                                    type: string
+                                  replacePrefixMatch:
+                                    type: string
+                                  scheme:
+                                    type: string
+                                  statusCode:
+                                    format: int32
+                                    type: integer
+                                type: object
+                              responseHeaderModifier:
+                                description: CompiledHeaderModifier sets, adds and
+                                  removes headers, in that order.
+                                properties:
+                                  add:
+                                    items:
+                                      description: CompiledHeader is one header name/value
+                                        pair.
+                                      properties:
+                                        name:
+                                          type: string
+                                        value:
+                                          type: string
+                                      required:
+                                      - name
+                                      - value
+                                      type: object
+                                    type: array
+                                  remove:
+                                    items:
+                                      type: string
+                                    type: array
+                                  set:
+                                    items:
+                                      description: CompiledHeader is one header name/value
+                                        pair.
+                                      properties:
+                                        name:
+                                          type: string
+                                        value:
+                                          type: string
+                                      required:
+                                      - name
+                                      - value
+                                      type: object
+                                    type: array
+                                type: object
+                              urlRewrite:
+                                description: CompiledRewrite rewrites the request
+                                  before proxying it.
+                                properties:
+                                  hostname:
+                                    type: string
+                                  replaceFullPath:
+                                    type: string
+                                  replacePrefixMatch:
+                                    type: string
+                                type: object
+                            type: object
                           target:
                             description: |-
                               Target is the in-cluster URL, for example

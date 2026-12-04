@@ -200,7 +200,7 @@ func TestFiltersAreCompiled(t *testing.T) {
 		},
 	}}
 
-	filters := compiledFilters(rule)
+	filters := compiledFilters(rule.Filters)
 
 	require.NotNil(t, filters.RequestHeaderModifier)
 	assert.Equal(t, []cfgwv1.CompiledHeader{{Name: "X-Set", Value: "set"}}, filters.RequestHeaderModifier.Set)
@@ -228,5 +228,113 @@ func TestUnknownFilterIsDropped(t *testing.T) {
 		{Type: gatewayv1.HTTPRouteFilterRequestMirror},
 	}}
 
-	assert.Equal(t, cfgwv1.CompiledFilters{}, compiledFilters(rule))
+	assert.Equal(t, cfgwv1.CompiledFilters{}, compiledFilters(rule.Filters))
+}
+
+// The compiled match is the only thing the proxy sees, so every field of the
+// Gateway API match must survive: a dropped header or query rule widens what a
+// route answers.
+func TestMatchDepthIsCompiled(t *testing.T) {
+	rule := gatewayv1.HTTPRouteRule{Matches: []gatewayv1.HTTPRouteMatch{{
+		Path:   &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchExact), Value: ptr.To("/a")},
+		Method: ptr.To(gatewayv1.HTTPMethodGet),
+		Headers: []gatewayv1.HTTPHeaderMatch{
+			{Name: "X-Trace", Value: "1"},
+			{Name: "X-Region", Value: "^eu", Type: ptr.To(gatewayv1.HeaderMatchRegularExpression)},
+		},
+		QueryParams: []gatewayv1.HTTPQueryParamMatch{{Name: "v", Value: "2"}},
+	}}}
+
+	matches := compiledMatches(rule)
+
+	require.Len(t, matches, 1)
+	assert.Equal(t, "Exact", matches[0].PathType)
+	assert.Equal(t, "/a", matches[0].PathValue)
+	require.NotNil(t, matches[0].Method)
+	assert.Equal(t, "GET", *matches[0].Method)
+	require.Len(t, matches[0].Headers, 2)
+	assert.Equal(t, "Exact", matches[0].Headers[0].Type)
+	assert.Equal(t, "RegularExpression", matches[0].Headers[1].Type)
+	require.Len(t, matches[0].QueryParams, 1)
+	assert.Equal(t, "v", matches[0].QueryParams[0].Name)
+}
+
+// A backend in another namespace must resolve there, not in the route's.
+func TestCrossNamespaceBackendUsesTheRefNamespace(t *testing.T) {
+	rule := gatewayv1.HTTPRouteRule{BackendRefs: []gatewayv1.HTTPBackendRef{{
+		BackendRef: gatewayv1.BackendRef{
+			BackendObjectReference: gatewayv1.BackendObjectReference{
+				Name:      "svc",
+				Namespace: ptr.To(gatewayv1.Namespace("shared")),
+				Port:      ptr.To(gatewayv1.PortNumber(8080)),
+			},
+		},
+	}}}
+
+	backends := compiledBackends(rule, "shop", "cluster.local")
+
+	require.Len(t, backends, 1)
+	assert.Equal(t, "http://svc.shared.svc.cluster.local:8080", backends[0].Target)
+}
+
+// Gateway API allows filters on a backendRef. Dropping them leaves the route
+// reporting success while the filter never happens.
+func TestBackendFiltersAreCompiled(t *testing.T) {
+	rule := gatewayv1.HTTPRouteRule{BackendRefs: []gatewayv1.HTTPBackendRef{{
+		BackendRef: gatewayv1.BackendRef{
+			BackendObjectReference: gatewayv1.BackendObjectReference{
+				Name: "svc",
+				Port: ptr.To(gatewayv1.PortNumber(80)),
+			},
+		},
+		Filters: []gatewayv1.HTTPRouteFilter{{
+			Type: gatewayv1.HTTPRouteFilterRequestHeaderModifier,
+			RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+				Set: []gatewayv1.HTTPHeader{{Name: "X-Tenant", Value: "acme"}},
+			},
+		}},
+	}}}
+
+	backends := compiledBackends(rule, "shop", "cluster.local")
+
+	require.Len(t, backends, 1)
+	require.NotNil(t, backends[0].Filters)
+	require.NotNil(t, backends[0].Filters.RequestHeaderModifier)
+	require.Len(t, backends[0].Filters.RequestHeaderModifier.Set, 1)
+	assert.Equal(t, "acme", backends[0].Filters.RequestHeaderModifier.Set[0].Value)
+}
+
+// Precedence compares the hostname that actually matched, so a rule must not rank
+// by the most specific name in its list: one rule carrying both an exact and a
+// wildcard name is two accidents waiting to happen.
+func TestHostnamePrecedenceUsesTheMatchingHostname(t *testing.T) {
+	both := compiledRule{spec: cfgwv1.CompiledRule{
+		Hostnames: []string{"a.example.com", "*.example.com"},
+		Match:     cfgwv1.CompiledMatch{PathType: "PathPrefix", PathValue: "/"},
+	}}
+	specific := compiledRule{spec: cfgwv1.CompiledRule{
+		Hostnames: []string{"*.sub.example.com"},
+		Match:     cfgwv1.CompiledMatch{PathType: "PathPrefix", PathValue: "/"},
+	}}
+
+	sorted := sortCompiledRules(expandHostnames([]compiledRule{both, specific}))
+
+	require.Len(t, sorted, 3, "a rule with two hostnames is one entry per hostname")
+	assert.Equal(t, []string{"a.example.com"}, sorted[0].Hostnames)
+	assert.Equal(t, []string{"*.sub.example.com"}, sorted[1].Hostnames)
+	assert.Equal(t, []string{"*.example.com"}, sorted[2].Hostnames,
+		"the wildcard copy of the first rule ranks by its own hostname, not by the exact one beside it")
+}
+
+// A rule that names no hostname stays a single entry: it serves every host the
+// listener accepts.
+func TestRuleWithoutHostnamesIsNotExpanded(t *testing.T) {
+	rule := compiledRule{spec: cfgwv1.CompiledRule{
+		Match: cfgwv1.CompiledMatch{PathType: "PathPrefix", PathValue: "/"},
+	}}
+
+	expanded := expandHostnames([]compiledRule{rule})
+
+	require.Len(t, expanded, 1)
+	assert.Empty(t, expanded[0].spec.Hostnames)
 }

@@ -675,3 +675,26 @@ func TestProvisionCreatesProxyIdentity(t *testing.T) {
 	require.Len(t, binding.Subjects, 1)
 	assert.Equal(t, gateway.ProxyName(gw), binding.Subjects[0].Name)
 }
+
+// The RouteTable is regenerated from the routes, so deleting it must not take the
+// data plane down until an unrelated event happens to fire.
+func TestRouteTableIsRebuiltWhenDeleted(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	createGatewayClassWithDomain(t, "test-routetable", "test-routetable-config", "example.com")
+	createGateway(t, "test-routetable", "rebuilt")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "rebuilt")
+	reconcileWith(t, reconciler, "rebuilt")
+
+	table := &cfgwv1.RouteTable{}
+	key := types.NamespacedName{Namespace: "default", Name: gateway.RouteTableName(&gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "rebuilt", Namespace: "default"}})}
+	require.NoError(t, k8sClient.Get(testCtx, key, table))
+	require.NoError(t, k8sClient.Delete(testCtx, table))
+
+	reconcileWith(t, reconciler, "rebuilt")
+
+	require.Eventually(t, func() bool {
+		return k8sClient.Get(testCtx, key, &cfgwv1.RouteTable{}) == nil
+	}, waitTimeout, waitInterval, "the route table must come back after a delete")
+}

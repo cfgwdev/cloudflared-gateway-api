@@ -158,6 +158,12 @@ type CompiledBackend struct {
 	//
 	// +optional
 	Weight int32 `json:"weight,omitempty"`
+
+	// Filters apply only when this backend is the one selected, which is what
+	// Gateway API's per-backendRef filters mean.
+	//
+	// +optional
+	Filters *CompiledFilters `json:"filters,omitempty"`
 }
 
 // RouteTable is the per-Gateway routing table the proxy serves. It is owned by

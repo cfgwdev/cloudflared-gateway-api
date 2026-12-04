@@ -179,34 +179,38 @@ func replacePrefix(path, prefix, replacement string) string {
 }
 
 // pickBackend selects one backend by weight. A zero weight is never selected, and
-// a rule whose weights are all zero has no backend to send the request to.
-func pickBackend(rule *cfgwv1.CompiledRule) (string, bool) {
+// a rule whose weights are all zero has no backend to send the request to. The
+// sum is int64 because the weights come from a user-writable object: two weights
+// near the int32 limit must not overflow into a negative total.
+func pickBackend(rule *cfgwv1.CompiledRule) (*cfgwv1.CompiledBackend, bool) {
 	if rule == nil {
-		return "", false
+		return nil, false
 	}
 
-	total := int32(0)
-	for _, backend := range rule.Backends {
+	total := int64(0)
+	for i := range rule.Backends {
+		backend := &rule.Backends[i]
 		if backend.Target == "" || backend.Weight <= 0 {
 			continue
 		}
-		total += backend.Weight
+		total += int64(backend.Weight)
 	}
-	if total == 0 {
-		return "", false
+	if total <= 0 {
+		return nil, false
 	}
 
-	pick := rand.Int32N(total)
-	for _, backend := range rule.Backends {
+	pick := rand.Int64N(total)
+	for i := range rule.Backends {
+		backend := &rule.Backends[i]
 		if backend.Target == "" || backend.Weight <= 0 {
 			continue
 		}
-		if pick < backend.Weight {
-			return backend.Target, true
+		if pick < int64(backend.Weight) {
+			return backend, true
 		}
-		pick -= backend.Weight
+		pick -= int64(backend.Weight)
 	}
-	return "", false
+	return nil, false
 }
 
 func requestInfoFrom(request *http.Request) requestInfo {

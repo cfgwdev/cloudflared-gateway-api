@@ -203,6 +203,9 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&gatewayv1.Gateway{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Secret{}).
+		// The RouteTable is this Gateway's routing table: a hand-deleted or
+		// hand-edited one must be rebuilt from the routes, not left to fail closed.
+		Owns(&cfgwv1.RouteTable{}).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencing)).
 		Watches(&cfgwv1.GatewayClassConfig{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysReferencingConfig)).
 		Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysForRoute)).

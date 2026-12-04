@@ -156,3 +156,44 @@ func verbsOf(t *testing.T, body string, resource string) map[string]bool {
 	t.Fatalf("no rule for %q", resource)
 	return nil
 }
+
+// The proxy image is a controller flag with a development default, so the chart
+// has to pass it: an install that never sets GatewayClassConfig.spec.proxyImage
+// would otherwise pull a tag nothing publishes and every Gateway would answer 1033.
+func TestChartPassesTheProxyImage(t *testing.T) {
+	deployment, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/deployment.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(deployment), "--proxy-image={{ .Values.proxyImage }}")
+
+	values, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/values.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(values), "\nproxyImage:", "the key has to exist for the template to render")
+}
+
+// The Gateway creates a RoleBinding to a ClusterRole named cfgw-proxy. Only the
+// chart shipped that role, so `make dev` produced a proxy whose informer was
+// denied and whose /readyz never left 503.
+func TestDevManifestShipsTheProxyClusterRole(t *testing.T) {
+	role, err := os.ReadFile("../../hack/dev/proxy-clusterrole.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(role), "name: cfgw-proxy")
+	assert.Contains(t, string(role), "routetables")
+	assert.Contains(t, verbsOf(t, string(role), "routetables"), "watch")
+
+	skaffold, err := os.ReadFile("../../skaffold.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(skaffold), "hack/dev/proxy-clusterrole.yaml",
+		"an unlisted manifest is never applied by `make dev`")
+}
+
+// The dry-run switch is what makes the data plane testable without a Cloudflare
+// account. Losing it silently turns the smoke script back into a dead end.
+func TestChartExposesTheDryRunSwitch(t *testing.T) {
+	values, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/values.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(values), "dryRun:")
+
+	deployment, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/deployment.yaml")
+	require.NoError(t, err)
+	assert.Contains(t, string(deployment), "--cloudflare-dry-run")
+}

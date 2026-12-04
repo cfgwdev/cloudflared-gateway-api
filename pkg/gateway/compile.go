@@ -61,7 +61,7 @@ func CompileRouteTable(ctx context.Context, c client.Reader, gw *gatewayv1.Gatew
 					spec: cfgwv1.CompiledRule{
 						Hostnames: hostnames,
 						Match:     match,
-						Filters:   compiledFilters(rule),
+						Filters:   compiledFilters(rule.Filters),
 						Backends:  backends,
 					},
 					namespace: route.Namespace,
@@ -73,7 +73,7 @@ func CompileRouteTable(ctx context.Context, c client.Reader, gw *gatewayv1.Gatew
 		}
 	}
 
-	return &cfgwv1.RouteTableSpec{Rules: sortCompiledRules(rules)}, nil
+	return &cfgwv1.RouteTableSpec{Rules: sortCompiledRules(expandHostnames(rules))}, nil
 }
 
 // servedHostnames returns the hostnames route serves through gw, and whether the
@@ -160,10 +160,10 @@ func queryMatchType(value *gatewayv1.QueryParamMatchType) string {
 
 // compiledFilters translates the filters of one route rule into the data-plane
 // shape. Filters the proxy does not implement are dropped rather than guessed at.
-func compiledFilters(rule gatewayv1.HTTPRouteRule) cfgwv1.CompiledFilters {
+func compiledFilters(routeFilters []gatewayv1.HTTPRouteFilter) cfgwv1.CompiledFilters {
 	var filters cfgwv1.CompiledFilters
-	for i := range rule.Filters {
-		filter := rule.Filters[i]
+	for i := range routeFilters {
+		filter := routeFilters[i]
 		switch filter.Type {
 		case gatewayv1.HTTPRouteFilterRequestHeaderModifier:
 			filters.RequestHeaderModifier = compiledHeaderModifier(filter.RequestHeaderModifier)
@@ -252,10 +252,16 @@ func compiledBackends(rule gatewayv1.HTTPRouteRule, routeNamespace string, clust
 			weight = *rule.BackendRefs[i].Weight
 		}
 
-		backends = append(backends, cfgwv1.CompiledBackend{
+		backend := cfgwv1.CompiledBackend{
 			Target: backendTarget(string(ref.Name), namespace, port, clusterDomain),
 			Weight: weight,
-		})
+		}
+		// A backendRef may carry its own filters; they apply only when this
+		// backend is the one the proxy selects.
+		if backendFilters := compiledFilters(rule.BackendRefs[i].Filters); !filtersEmpty(backendFilters) {
+			backend.Filters = &backendFilters
+		}
+		backends = append(backends, backend)
 	}
 	return backends
 }
@@ -268,6 +274,33 @@ func backendTarget(name string, namespace string, port int32, clusterDomain stri
 
 // sortCompiledRules orders the rules by Gateway API precedence and drops the
 // tie-break metadata: the proxy takes the first match and never sorts.
+// expandHostnames turns a rule that serves several names into one entry per name,
+// so the proxy can keep taking the first match: precedence then always compares
+// the hostname that actually matched, which is what Gateway API specifies.
+func expandHostnames(rules []compiledRule) []compiledRule {
+	expanded := make([]compiledRule, 0, len(rules))
+	for _, rule := range rules {
+		if len(rule.spec.Hostnames) == 0 {
+			expanded = append(expanded, rule)
+			continue
+		}
+		for _, hostname := range rule.spec.Hostnames {
+			copied := rule
+			copied.spec.Hostnames = []string{hostname}
+			expanded = append(expanded, copied)
+		}
+	}
+	return expanded
+}
+
+// filtersEmpty reports whether a filter set carries nothing to apply.
+func filtersEmpty(filters cfgwv1.CompiledFilters) bool {
+	return filters.RequestHeaderModifier == nil &&
+		filters.ResponseHeaderModifier == nil &&
+		filters.RequestRedirect == nil &&
+		filters.URLRewrite == nil
+}
+
 func sortCompiledRules(rules []compiledRule) []cfgwv1.CompiledRule {
 	ordered := append([]compiledRule(nil), rules...)
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -322,24 +355,19 @@ func outranks(a compiledRule, b compiledRule) bool {
 	return a.ruleIndex < b.ruleIndex
 }
 
-// hostnameSpecificity returns the precedence of the most specific hostname of a
-// rule: an exact name always beats a wildcard, and longer suffixes beat shorter.
+// hostnameSpecificity returns the precedence of the hostname of a rule: an exact
+// name always beats a wildcard, and longer names beat shorter. Rules are expanded
+// to one hostname each before sorting, so this is always the matching name.
 func hostnameSpecificity(hostnames []string) (exact bool, length int) {
 	for _, hostname := range hostnames {
-		isWildcard := strings.HasPrefix(hostname, "*.")
-		suffixLength := len(strings.TrimPrefix(hostname, "*."))
-		if !isWildcard {
-			if !exact || suffixLength > length {
-				length = suffixLength
-			}
-			exact = true
-			continue
+		if !strings.HasPrefix(hostname, "*.") {
+			return true, len(hostname)
 		}
-		if !exact && suffixLength > length {
+		if suffixLength := len(strings.TrimPrefix(hostname, "*.")); suffixLength > length {
 			length = suffixLength
 		}
 	}
-	return exact, length
+	return false, length
 }
 
 // pathTypeRank maps a path match type to its precedence: lower wins. An empty type

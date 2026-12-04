@@ -39,6 +39,10 @@ spec:
             - --namespace=$(NAMESPACE)
             - --cloudflared-protocol={{ .Values.cloudflared.protocol }}
             - --cluster-domain={{ .Values.clusterDomain | default "cluster.local" }}
+            - --proxy-image={{ .Values.proxyImage }}
+            {{- if .Values.cloudflare.dryRun }}
+            - --cloudflare-dry-run
+            {{- end }}
             - "--dns-comment-template={{ .Values.dnsCommentTemplate | default "" }}"
             {{- range .Values.cloudflared.extraArgs }}
             - --cloudflared-extra-args={{ . }}

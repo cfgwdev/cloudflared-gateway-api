@@ -25,6 +25,8 @@ var edgeUnreachable = map[string]string{
 	"HTTPRouteRedirectPath":             "requires example.org to reach the route before it can be redirected",
 	"HTTPRouteRedirectPort":             "requires example.org, and asserts a redirect to a port the edge does not serve",
 	"HTTPRouteRewriteHost":              "requires rewrite.example to reach the route before its Host can be rewritten",
+	"HTTPRouteHTTPSListener":            "drives example.org, unknown-example.org and second-example.org, none of which this controller publishes",
+	"GatewayInvalidTLSConfiguration":    "asserts InvalidCertificateRef for a bad certificateRef; this controller reports certificateRefs as resolved because Cloudflare owns the certificate",
 }
 
 // skippedTests is what the suite is told to leave out, sorted so two runs of the

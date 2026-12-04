@@ -178,9 +178,9 @@ func TestWeightedBackendDistribution(t *testing.T) {
 	const picks = 1000
 	counts := map[string]int{}
 	for i := 0; i < picks; i++ {
-		target, ok := pickBackend(rule)
+		backend, ok := pickBackend(rule)
 		require.True(t, ok)
-		counts[target]++
+		counts[backend.Target]++
 	}
 
 	assert.Zero(t, counts["http://never"], "a zero weight must never be picked")

@@ -195,6 +195,12 @@ func compilePath(match cfgwv1.CompiledMatch) (pathMatcher, error) {
 	if matcher.value == "" {
 		matcher.value = "/"
 	}
+	if matcher.kind != "RegularExpression" {
+		// Requests are matched in their escaped form, so a literal path is
+		// compared in the same form: a route written as "/admin/panel" must not
+		// be reachable as "/admin%2Fpanel".
+		matcher.value = (&url.URL{Path: matcher.value}).EscapedPath()
+	}
 	if matcher.kind == "RegularExpression" {
 		regex, err := regexp.Compile(matcher.value)
 		if err != nil {

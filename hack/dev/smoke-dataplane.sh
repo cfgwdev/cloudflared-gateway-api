@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Cluster-local smoke test of the data plane: no Cloudflare account, no edge.
+# Cluster-local smoke test of the data plane. It needs no Cloudflare account and no
+# public zone, because the controller runs with --cloudflare-dry-run: it provisions
+# every in-cluster object but creates no tunnel and no DNS record.
 #
 # It proves the in-cluster half of Plan 3 against a real API server and a real
 # proxy pod — that a Gateway compiles a RouteTable, that the proxy reads it, and
 # that a request for an attached route's hostname reaches the demo backend.
+#
+# What it cannot prove, because there is no edge here: that Cloudflare routes the
+# hostname to the tunnel. `make conformance-test` covers that half against a real
+# account and zone.
 #
 # Requires: docker, kind, kubectl, helm.
 set -euo pipefail
@@ -34,8 +40,8 @@ echo "==> installing the chart"
 helm upgrade --install cfgw "$ROOT/helm/cloudflare-tunnel-ingress-controller" \
   --namespace cfgw-system --create-namespace \
   --set image.repository="${CONTROLLER_IMAGE%:*}" --set image.tag="${CONTROLLER_IMAGE##*:}" \
-  --set cloudflare.apiToken=smoke --set cloudflare.accountId=smoke \
-  --set controller.proxyImage="$PROXY_IMAGE"
+  --set cloudflare.dryRun=true \
+  --set proxyImage="$PROXY_IMAGE"
 
 kubectl -n cfgw-system rollout status deployment --timeout=180s
 

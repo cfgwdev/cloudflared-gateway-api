@@ -7,6 +7,11 @@ cloudflare:
   tunnelName: ""
   apiToken: ""
 
+  # dryRun provisions the in-cluster data plane without contacting Cloudflare, so
+  # the proxy can be exercised with no account. It creates no tunnel and no DNS
+  # record, so a Gateway in this mode is not reachable from the internet.
+  dryRun: false
+
   # Uncomment if you would like to use an existing secret instead of the creating a new one.
   # secretRef:
   #   name: cloudflare-external-secret
@@ -20,6 +25,12 @@ image:
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
+
+# The per-Gateway data-plane proxy the controller deploys. Its tag must point at a
+# published image: leaving the default tag in place on a release install pulls a
+# tag nothing publishes, and every Gateway answers with a Cloudflare 1033 until it
+# is set.
+proxyImage: ghcr.io/cfgwdev/cfgw-proxy:dev
 
 imagePullSecrets: []
 nameOverride: ""
