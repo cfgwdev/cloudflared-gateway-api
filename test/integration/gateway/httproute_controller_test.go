@@ -6,11 +6,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/gateway"
 )
@@ -218,4 +220,192 @@ func TestRouteStatusWriteIsIdempotent(t *testing.T) {
 
 	assert.Equal(t, settled.ResourceVersion, getRoute(t, "default", "idem").ResourceVersion,
 		"reconciling an unchanged route must not rewrite its status")
+}
+
+func createBackendService(t *testing.T, namespace string, name string) *corev1.Service {
+	t.Helper()
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Port: 80}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(testCtx, service), "create Service %s/%s", namespace, name)
+	requireCleanup(t, service)
+	return service
+}
+
+func createReferenceGrant(t *testing.T, namespace string, name string, fromNamespace string, toName *string) *gatewayv1beta1.ReferenceGrant {
+	t.Helper()
+	to := gatewayv1beta1.ReferenceGrantTo{Group: "", Kind: "Service"}
+	if toName != nil {
+		to.Name = ptr.To(gatewayv1beta1.ObjectName(*toName))
+	}
+	grant := &gatewayv1beta1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Spec: gatewayv1beta1.ReferenceGrantSpec{
+			From: []gatewayv1beta1.ReferenceGrantFrom{{
+				Group:     gatewayv1beta1.Group(gatewayv1.GroupVersion.Group),
+				Kind:      gatewayv1beta1.Kind("HTTPRoute"),
+				Namespace: gatewayv1beta1.Namespace(fromNamespace),
+			}},
+			To: []gatewayv1beta1.ReferenceGrantTo{to},
+		},
+	}
+	require.NoError(t, k8sClient.Create(testCtx, grant), "create ReferenceGrant %s/%s", namespace, name)
+	requireCleanup(t, grant)
+	return grant
+}
+
+// pointBackendAt moves the route's single backend to namespace before updating it.
+func pointBackendAt(t *testing.T, route *gatewayv1.HTTPRoute, namespace string, name string) *gatewayv1.HTTPRoute {
+	t.Helper()
+	route.Spec.Rules[0].BackendRefs[0].Namespace = ptr.To(gatewayv1.Namespace(namespace))
+	route.Spec.Rules[0].BackendRefs[0].Name = gatewayv1.ObjectName(name)
+	require.NoError(t, k8sClient.Update(testCtx, route), "point backend at %s/%s", namespace, name)
+	return route
+}
+
+func resolvedRefsCondition(t *testing.T, route *gatewayv1.HTTPRoute) *metav1.Condition {
+	t.Helper()
+	return routeCondition(t, ourParentStatus(t, route), gatewayv1.RouteConditionResolvedRefs)
+}
+
+// A backend that does not exist resolves nothing, so the route must not report
+// itself as ready to serve.
+func TestBackendNotFound(t *testing.T) {
+	createGatewayClass(t, "test-backend-missing", gateway.ControllerName, nil)
+	createGateway(t, "test-backend-missing", "missing-gw")
+	createRoute(t, "default", "missing", types.NamespacedName{Name: "missing-gw"}, "missing.example.com")
+
+	reconcileRoute(t, "default", "missing")
+
+	resolved := resolvedRefsCondition(t, getRoute(t, "default", "missing"))
+	assert.Equal(t, metav1.ConditionFalse, resolved.Status)
+	assert.Equal(t, string(gatewayv1.RouteReasonBackendNotFound), resolved.Reason)
+}
+
+// Only a core Service may be a backend; anything else is an invalid kind, not a
+// missing object.
+func TestBackendInvalidKind(t *testing.T) {
+	createGatewayClass(t, "test-backend-kind", gateway.ControllerName, nil)
+	createGateway(t, "test-backend-kind", "kind-gw")
+	route := createRoute(t, "default", "wrongkind", types.NamespacedName{Name: "kind-gw"})
+	route.Spec.Rules[0].BackendRefs[0].Kind = ptr.To(gatewayv1.Kind("Secret"))
+	require.NoError(t, k8sClient.Update(testCtx, route))
+
+	reconcileRoute(t, "default", "wrongkind")
+
+	resolved := resolvedRefsCondition(t, getRoute(t, "default", "wrongkind"))
+	assert.Equal(t, metav1.ConditionFalse, resolved.Status)
+	assert.Equal(t, string(gatewayv1.RouteReasonInvalidKind), resolved.Reason)
+}
+
+// A cross-namespace backend needs a grant in the target namespace, and creating
+// that grant later must flip the status without touching the route.
+func TestCrossNamespaceNeedsGrant(t *testing.T) {
+	createGatewayClass(t, "test-backend-grant", gateway.ControllerName, nil)
+	createGateway(t, "test-backend-grant", "grant-gw")
+	createNamespace(t, "backend", nil)
+	createBackendService(t, "backend", "app")
+
+	route := createRoute(t, "default", "crossns", types.NamespacedName{Name: "grant-gw"})
+	pointBackendAt(t, route, "backend", "app")
+
+	reconcileRoute(t, "default", "crossns")
+
+	resolved := resolvedRefsCondition(t, getRoute(t, "default", "crossns"))
+	assert.Equal(t, metav1.ConditionFalse, resolved.Status)
+	assert.Equal(t, string(gatewayv1.RouteReasonRefNotPermitted), resolved.Reason)
+
+	createReferenceGrant(t, "backend", "allow-default", "default", nil)
+	reconcileRoute(t, "default", "crossns")
+
+	resolved = resolvedRefsCondition(t, getRoute(t, "default", "crossns"))
+	assert.Equal(t, metav1.ConditionTrue, resolved.Status, "a matching grant must resolve the reference")
+	assert.Equal(t, string(gatewayv1.RouteReasonResolvedRefs), resolved.Reason)
+}
+
+// Without a grant the reason must not depend on whether the Service exists, or a
+// route could probe another namespace's contents.
+func TestCrossNamespaceWithoutGrantHidesExistence(t *testing.T) {
+	createGatewayClass(t, "test-backend-probe", gateway.ControllerName, nil)
+	createGateway(t, "test-backend-probe", "probe-gw")
+	createNamespace(t, "secret-ns", nil)
+
+	route := createRoute(t, "default", "probe", types.NamespacedName{Name: "probe-gw"})
+	pointBackendAt(t, route, "secret-ns", "does-not-exist")
+
+	reconcileRoute(t, "default", "probe")
+
+	resolved := resolvedRefsCondition(t, getRoute(t, "default", "probe"))
+	assert.Equal(t, string(gatewayv1.RouteReasonRefNotPermitted), resolved.Reason,
+		"the refusal must come before the existence check")
+}
+
+// A grant that exists but names a different target Service must not permit.
+func TestGrantForAnotherServiceDoesNotResolve(t *testing.T) {
+	createGatewayClass(t, "test-backend-scoped", gateway.ControllerName, nil)
+	createGateway(t, "test-backend-scoped", "scoped-gw")
+	createNamespace(t, "scoped-ns", nil)
+	createBackendService(t, "scoped-ns", "app")
+
+	route := createRoute(t, "default", "scoped", types.NamespacedName{Name: "scoped-gw"})
+	pointBackendAt(t, route, "scoped-ns", "app")
+	createReferenceGrant(t, "scoped-ns", "allow-other", "default", ptr.To("other-svc"))
+
+	reconcileRoute(t, "default", "scoped")
+
+	resolved := resolvedRefsCondition(t, getRoute(t, "default", "scoped"))
+	assert.Equal(t, string(gatewayv1.RouteReasonRefNotPermitted), resolved.Reason)
+}
+
+// The grant watch, not a manual reconcile, is what makes cross-namespace access
+// work in a real cluster: the route is never edited, so nothing else would
+// re-trigger it.
+func TestReferenceGrantWatchResolvesRoute(t *testing.T) {
+	startTestManager(t, (&gateway.HTTPRouteReconciler{Client: k8sClient}).SetupWithManager)
+
+	createGatewayClass(t, "test-grant-watch", gateway.ControllerName, nil)
+	createGateway(t, "test-grant-watch", "watch-gw")
+	createNamespace(t, "watch-backend", nil)
+	createBackendService(t, "watch-backend", "app")
+
+	route := createRoute(t, "default", "watched", types.NamespacedName{Name: "watch-gw"})
+	pointBackendAt(t, route, "watch-backend", "app")
+
+	require.Eventually(t, func() bool {
+		reason, _ := ourResolvedRefs(t, "default", "watched")
+		return reason == string(gatewayv1.RouteReasonRefNotPermitted)
+	}, waitTimeout, waitInterval, "the route never reported the refused reference")
+
+	createReferenceGrant(t, "watch-backend", "allow-default", "default", nil)
+
+	require.Eventually(t, func() bool {
+		_, resolved := ourResolvedRefs(t, "default", "watched")
+		return resolved
+	}, waitTimeout, waitInterval, "creating a ReferenceGrant never re-reconciled the route")
+}
+
+// ourResolvedRefs reads the reported ResolvedRefs condition without failing the
+// test: it is polled from a goroutine, where a fatal assertion would hide the
+// real diagnosis.
+func ourResolvedRefs(t *testing.T, namespace string, name string) (string, bool) {
+	t.Helper()
+
+	route := &gatewayv1.HTTPRoute{}
+	if err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, route); err != nil {
+		return "", false
+	}
+	for i := range route.Status.Parents {
+		if route.Status.Parents[i].ControllerName != gateway.ControllerName {
+			continue
+		}
+		condition := apimeta.FindStatusCondition(route.Status.Parents[i].Conditions, string(gatewayv1.RouteConditionResolvedRefs))
+		if condition == nil {
+			return "", false
+		}
+		return condition.Reason, condition.Status == metav1.ConditionTrue
+	}
+	return "", false
 }

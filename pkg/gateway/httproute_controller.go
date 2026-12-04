@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 // HTTPRouteReconciler reports whether a route attaches to the Gateways of this
@@ -75,10 +76,18 @@ func (r *HTTPRouteReconciler) parentStatuses(ctx context.Context, route *gateway
 		}
 
 		attached := AttachedListeners(gw, route, routeNs, ref)
+		resolved, err := resolvedRefsCondition(ctx, r.Client, route)
+		if err != nil {
+			return nil, err
+		}
+
 		statuses = append(statuses, gatewayv1.RouteParentStatus{
 			ParentRef:      *ref,
 			ControllerName: ControllerName,
-			Conditions:     []metav1.Condition{acceptedCondition(route, gw, ref, attached, routeNs)},
+			Conditions: []metav1.Condition{
+				acceptedCondition(route, gw, ref, attached, routeNs),
+				resolved,
+			},
 		})
 	}
 	return statuses, nil
@@ -198,6 +207,29 @@ func rejectionReason(
 			gw.Namespace, gw.Name)
 }
 
+// resolvedRefsCondition reports whether every backend of the route can be
+// served. A transient API error is returned rather than reported as a condition:
+// an unreadable Service is not the same as a missing one.
+func resolvedRefsCondition(ctx context.Context, c client.Client, route *gatewayv1.HTTPRoute) (metav1.Condition, error) {
+	resolved, reason, message, err := ResolveBackends(ctx, c, route)
+	if err != nil {
+		return metav1.Condition{}, err
+	}
+
+	condition := metav1.Condition{
+		Type:               string(gatewayv1.RouteConditionResolvedRefs),
+		Status:             metav1.ConditionTrue,
+		Reason:             string(reason),
+		Message:            "All backendRefs resolved",
+		ObservedGeneration: route.Generation,
+	}
+	if !resolved {
+		condition.Status = metav1.ConditionFalse
+		condition.Message = message
+	}
+	return condition, nil
+}
+
 func sectionNameOf(ref *gatewayv1.ParentReference) string {
 	if ref.SectionName == nil {
 		return ""
@@ -233,7 +265,11 @@ func mergeParentStatuses(previous, ours []gatewayv1.RouteParentStatus) []gateway
 			ControllerName: ControllerName,
 		}
 		if existing, ok := findOurParentStatus(previous, entry.ParentRef); ok {
-			entry.Conditions = existing.Conditions
+			// Copy: SetStatusCondition writes into the slice, and sharing the
+			// array would mutate the status object this reconcile compares
+			// against, hiding the change from the equality guard.
+			entry.Conditions = make([]metav1.Condition, len(existing.Conditions))
+			copy(entry.Conditions, existing.Conditions)
 		}
 		for j := range ours[i].Conditions {
 			meta.SetStatusCondition(&entry.Conditions, ours[i].Conditions[j])
@@ -265,6 +301,7 @@ func (r *HTTPRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingGateway)).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingClass)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.routesInChangedNamespace)).
+		Watches(&gatewayv1beta1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.routesReferencingGrant)).
 		Complete(r)
 }
 
@@ -349,4 +386,44 @@ func (r *HTTPRouteReconciler) routesInChangedNamespace(ctx context.Context, obj 
 		})
 	}
 	return requests
+}
+
+// routesReferencingGrant enqueues the routes that reference a backend in the
+// grant's namespace, so granting cross-namespace access resolves a reference that
+// was already reported as refused — without the route being edited.
+func (r *HTTPRouteReconciler) routesReferencingGrant(ctx context.Context, obj client.Object) []reconcile.Request {
+	grant, ok := obj.(*gatewayv1beta1.ReferenceGrant)
+	if !ok {
+		return nil
+	}
+
+	routes := &gatewayv1.HTTPRouteList{}
+	if err := r.List(ctx, routes); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list HTTPRoutes for ReferenceGrant change", "namespace", grant.Namespace)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range routes.Items {
+		route := &routes.Items[i]
+		if !routeReferencesNamespace(route, grant.Namespace) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: route.Namespace, Name: route.Name},
+		})
+	}
+	return requests
+}
+
+func routeReferencesNamespace(route *gatewayv1.HTTPRoute, namespace string) bool {
+	for ruleIndex := range route.Spec.Rules {
+		for refIndex := range route.Spec.Rules[ruleIndex].BackendRefs {
+			ref := route.Spec.Rules[ruleIndex].BackendRefs[refIndex].BackendRef
+			if ref.Namespace != nil && string(*ref.Namespace) == namespace {
+				return true
+			}
+		}
+	}
+	return false
 }
