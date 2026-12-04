@@ -3,30 +3,30 @@ Thank you for installing cfgw-gateway-controller! 🎉
 Next steps:
   1. Verify the controller is running:
      kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "cfgw-gateway-controller.name" . }}
-  2. Note that this release is the Gateway API foundation: the controller reconciles GatewayClasses only and does not serve traffic yet. Gateway and HTTPRoute support arrives in a later release.
 
-We want to make the controller even better for you. Please share your experience in our short community survey:
-  https://forms.gle/GqZomrLdb1vzyVJDA
+  2. Create a GatewayClassConfig (declaring the DNS zone to manage), then a
+     GatewayClass with controllerName "cfgw.dev/controller" that references it:
 
-Or scan this QR code with your phone:
+     apiVersion: cfgw.dev/v1alpha1
+     kind: GatewayClassConfig
+     metadata:
+       name: cfgw
+     spec:
+       baseDomain: <your-cloudflare-zone>
+     ---
+     apiVersion: gateway.networking.k8s.io/v1
+     kind: GatewayClass
+     metadata:
+       name: cfgw
+     spec:
+       controllerName: cfgw.dev/controller
+       parametersRef:
+         group: cfgw.dev
+         kind: GatewayClassConfig
+         name: cfgw
 
-  █████████████████████████████████████
-  █████████████████████████████████████
-  ████ ▄▄▄▄▄ ██▀▄██▀▄██   ▀█ ▄▄▄▄▄ ████
-  ████ █   █ █▄▀█▄▀▀█▄██▀▄██ █   █ ████
-  ████ █▄▄▄█ ██▄▀▀ ▄▀▀ ██ ██ █▄▄▄█ ████
-  ████▄▄▄▄▄▄▄█ █▄▀▄█▄▀▄▀▄█▄█▄▄▄▄▄▄▄████
-  ████  ▄█ ▄▄▄▄▀█▀ ▀█▀ ██ ▀▄ ██▀▄█▀████
-  █████▀▄▀ ▄▄▄█▀ ▄ ▀ ▀ ▀█▀██ ▄ █▄ ▄████
-  ████▄▀ ▀▀▄▄▀ █  ██ ▀  ██▀▀ ██ █▄ ████
-  ████▄▀ ▀▀▄▄ ▀█▄▀█▄██▄▀██▀ ▀▀█ █ ▄████
-  ████▄▀ ▀▀▀▄▄▀ █▀ ▀█   █▀   ▄█ ▀▄ ████
-  ████▄▀▄▄██▄▀▀██▄ ▀ █  ▄█▀▄ ▄▀▀█ ▄████
-  ████▄████▄▄█▀▄▀ ██ ▀▀    ▄▄▄ █▀▀▀████
-  ████ ▄▄▄▄▄ █ █▄▀█▄█▀█▀   █▄█  █▄ ████
-  ████ █   █ █▄▄▀▀ ▀█▄▀ ▀█▄▄▄  █▀▀ ████
-  ████ █▄▄▄█ █   ▄ ▀ █▄ █  █▀  ▄█▀▄████
-  ████▄▄▄▄▄▄▄█▄▄▄▄██▄▄█▄█▄▄█▄▄▄██▄▄████
-  █████████████████████████████████████
-  █████████████████████████████████████
+  3. Create a Gateway and HTTPRoutes. The controller provisions a dedicated
+     data plane (proxy + cloudflared + tunnel) per Gateway and publishes the
+     DNS records. See docs/crds/ for the CRD reference.
 
+  Note: the upstream Gateway API CRDs must be installed in the cluster.

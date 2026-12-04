@@ -4,7 +4,6 @@
 
 cloudflare:
   accountId: ""
-  tunnelName: ""
   apiToken: ""
 
   # dryRun provisions the in-cluster data plane without contacting Cloudflare, so
@@ -107,9 +106,12 @@ leaderElection:
 metrics:
   port: 9090
 
-# ServiceMonitor objects for the Prometheus Operator. One switch creates
-# ServiceMonitors for both metrics endpoints: the controller and the managed
-# cloudflared connectors. Requires the Prometheus Operator CRDs.
+# ServiceMonitor for the Prometheus Operator, scraping the controller's metrics
+# endpoint. Requires the Prometheus Operator CRDs.
+#
+# The per-Gateway cloudflared connectors are created dynamically by the
+# controller and are not scraped by this chart; per-connector metrics are a
+# future controller-side feature.
 serviceMonitor:
   create: false
   labels: {}
@@ -117,11 +119,6 @@ serviceMonitor:
   scrapeTimeout: ""
   metricRelabelings: []
   relabelings: []
-  # Settings that only apply to the cloudflared connectors endpoint.
-  cloudflared:
-    jobLabel: ""
-    honorLabels: false
-    scheme: http
 
 # Health endpoint of the controller, used by liveness and readiness probes.
 healthProbe:
@@ -144,8 +141,8 @@ cloudflared:
   # Example: ["--post-quantum", "--edge-ip-version", "4"]
   extraArgs: []
 
-  # Pod template customization for the controlled-cloudflared-connector Deployment.
-  # These fields are applied to the cloudflared pods managed by the controller.
+  # Pod template customization applied to every per-Gateway cloudflared connector
+  # Deployment the controller manages.
   resources: {}
   securityContext: {}
   podSecurityContext: {}
@@ -162,9 +159,3 @@ cloudflared:
     startup: {}
   volumes: []
   volumeMounts: []
-
-  # PodDisruptionBudget for the controlled-cloudflared-connector Deployment.
-  pdb:
-    enabled: false
-    # minAvailable: 1
-    # maxUnavailable: 1
