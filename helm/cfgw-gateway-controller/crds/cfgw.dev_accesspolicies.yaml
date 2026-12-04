@@ -45,6 +45,138 @@ spec:
               AccessPolicySpec is the desired Access protection for the hostnames the
               targetRefs serve.
             properties:
+              allowedIdPs:
+                description: |-
+                  AllowedIDPs restricts the Access login page to these Cloudflare Access
+                  identity provider IDs. Empty offers every IdP configured on the account.
+                items:
+                  minLength: 1
+                  type: string
+                type: array
+              appLauncherVisible:
+                description: AppLauncherVisible lists the application in the Access
+                  app launcher.
+                type: boolean
+              approvalGroups:
+                description: |-
+                  ApprovalGroups are the approvers a request can be sent to when
+                  ApprovalRequired is set.
+                items:
+                  description: |-
+                    ApprovalGroup is one group of approvers that can sign off on a request when
+                    the policy requires approval.
+                  properties:
+                    approvalsNeeded:
+                      description: |-
+                        ApprovalsNeeded is how many of the group's members must approve a
+                        request. Unset lets Cloudflare apply its default.
+                      minimum: 1
+                      type: integer
+                    emailAddresses:
+                      description: EmailAddresses are the approvers, by address.
+                      items:
+                        minLength: 1
+                        type: string
+                      type: array
+                    emailListUUID:
+                      description: |-
+                        EmailListUUID is the Cloudflare Access email list that holds the
+                        approvers. Leave it empty when EmailAddresses names them directly.
+                      type: string
+                  type: object
+                type: array
+              approvalRequired:
+                description: |-
+                  ApprovalRequired makes an approver sign off before Access grants a
+                  session. It applies to each generated rule.
+                type: boolean
+              autoRedirectToIdentity:
+                description: |-
+                  AutoRedirectToIdentity skips the Access login page and sends the browser
+                  straight to the identity provider.
+                type: boolean
+              cors:
+                description: CORS is the cross-origin policy Access applies to the
+                  application.
+                properties:
+                  allow_all_headers:
+                    description: AllowAllHeaders lets a cross-origin request send
+                      any header.
+                    type: boolean
+                  allow_all_methods:
+                    description: AllowAllMethods lets a cross-origin request use any
+                      HTTP method.
+                    type: boolean
+                  allow_all_origins:
+                    description: AllowAllOrigins lets any origin make a cross-origin
+                      request.
+                    type: boolean
+                  allow_credentials:
+                    description: AllowCredentials lets a cross-origin request carry
+                      credentials.
+                    type: boolean
+                  allowed_headers:
+                    description: AllowedHeaders are the request headers a cross-origin
+                      request may send.
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                  allowed_methods:
+                    description: AllowedMethods are the HTTP methods a cross-origin
+                      request may use.
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                  allowed_origins:
+                    description: AllowedOrigins are the origins a cross-origin request
+                      may come from.
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                  max_age:
+                    description: |-
+                      MaxAge is how long, in seconds, a browser may cache the preflight
+                      response.
+                    minimum: 0
+                    type: integer
+                type: object
+              customDenyMessage:
+                description: CustomDenyMessage is the message the Access deny page
+                  shows.
+                type: string
+              customDenyURL:
+                description: |-
+                  CustomDenyURL sends a denied request to this URL instead of the Access
+                  deny page.
+                type: string
+              enableBindingCookie:
+                description: |-
+                  EnableBindingCookie binds the Access session cookie to the client's
+                  connection, so a copied cookie cannot be replayed from another client.
+                type: boolean
+              httpOnlyCookieAttribute:
+                description: |-
+                  HTTPOnlyCookieAttribute hides the Access session cookie from page
+                  scripts.
+                type: boolean
+              isolationRequired:
+                description: |-
+                  IsolationRequired forces browser isolation for every session on the
+                  application. It applies to each generated rule.
+                type: boolean
+              purposeJustificationPrompt:
+                description: |-
+                  PurposeJustificationPrompt is the question asked when
+                  PurposeJustificationRequired is set.
+                type: string
+              purposeJustificationRequired:
+                description: |-
+                  PurposeJustificationRequired makes the visitor justify why they need
+                  access before Access grants a session. It applies to each generated rule.
+                type: boolean
               rules:
                 description: Rules are the Access policy rules, in the order Access
                   evaluates them.
@@ -62,6 +194,7 @@ spec:
                       - Allow
                       - Deny
                       - Bypass
+                      - ServiceAuth
                       type: string
                     emailDomains:
                       description: EmailDomains are the domains whose addresses this
@@ -81,6 +214,407 @@ spec:
                         Everyone selects every identity. True matches anyone; false and unset
                         select no one.
                       type: boolean
+                    exclude:
+                      description: |-
+                        Exclude removes identities from what the include admitted, NOT-ed: a
+                        match here is refused even when the include selected it. On its own it
+                        admits no one.
+                      properties:
+                        accessGroups:
+                          description: AccessGroups are the Cloudflare Access group
+                            IDs this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        anyValidServiceToken:
+                          description: |-
+                            AnyValidServiceToken matches any service token Cloudflare Access knows,
+                            without naming the client IDs. True matches; false and unset select no
+                            one.
+                          type: boolean
+                        authMethod:
+                          description: |-
+                            AuthMethod is the authentication method the identity must have used, e.g.
+                            "mfa". Empty matches anything.
+                          type: string
+                        certificateCommonNames:
+                          description: |-
+                            CertificateCommonNames are the client certificate common names this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        countries:
+                          description: |-
+                            Countries are the ISO-3166-1 alpha-2 country codes this selector matches,
+                            e.g. "VN".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        devicePostures:
+                          description: |-
+                            DevicePostures are the Cloudflare device posture integration UIDs the
+                            client device must satisfy.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emailDomains:
+                          description: EmailDomains are the domains whose addresses
+                            this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emails:
+                          description: Emails are the addresses this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        everyone:
+                          description: |-
+                            Everyone selects every identity. True matches anyone; false and unset
+                            select no one.
+                          type: boolean
+                        githubOrgs:
+                          description: |-
+                            GitHubOrgs select members of a GitHub organization, optionally narrowed
+                            to one team.
+                          items:
+                            description: |-
+                              GitHubOrgRef selects the members of a GitHub organization, or of one team in
+                              it, as seen through a Cloudflare Access identity provider.
+                            properties:
+                              identityProviderId:
+                                description: |-
+                                  IdentityProviderID is the Cloudflare Access identity provider that
+                                  federates GitHub. Access requires it.
+                                minLength: 1
+                                type: string
+                              org:
+                                description: Org is the GitHub organization name.
+                                minLength: 1
+                                type: string
+                              team:
+                                description: |-
+                                  Team narrows the selector to one team of Org. Empty selects every member
+                                  of the organization.
+                                type: string
+                            required:
+                            - identityProviderId
+                            - org
+                            type: object
+                          type: array
+                        ipRanges:
+                          description: IPRanges are the CIDR blocks this selector
+                            matches, e.g. "10.0.0.0/8".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        loginMethods:
+                          description: |-
+                            LoginMethods are the Cloudflare Access identity provider IDs this
+                            selector matches: the identity must have logged in through one of them.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        raw:
+                          description: |-
+                            Raw is the escape hatch for selector dimensions Cloudflare supports but
+                            this API does not model yet, such as WARP, Gateway, OIDC claims and user
+                            risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
+                            passed verbatim into the Access term list. Advanced and unstable.
+                          items:
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        serviceTokens:
+                          description: |-
+                            ServiceTokens are the Cloudflare Access service token client IDs this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        validCertificate:
+                          description: |-
+                            ValidCertificate matches identities presenting a client certificate
+                            issued by a configured mutual-TLS root. True matches; false and unset
+                            select no one.
+                          type: boolean
+                      type: object
+                    include:
+                      description: |-
+                        Include selects who this rule applies to, OR-ed together. It is merged
+                        with the flat include fields above, which stay valid as shorthand.
+                      properties:
+                        accessGroups:
+                          description: AccessGroups are the Cloudflare Access group
+                            IDs this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        anyValidServiceToken:
+                          description: |-
+                            AnyValidServiceToken matches any service token Cloudflare Access knows,
+                            without naming the client IDs. True matches; false and unset select no
+                            one.
+                          type: boolean
+                        authMethod:
+                          description: |-
+                            AuthMethod is the authentication method the identity must have used, e.g.
+                            "mfa". Empty matches anything.
+                          type: string
+                        certificateCommonNames:
+                          description: |-
+                            CertificateCommonNames are the client certificate common names this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        countries:
+                          description: |-
+                            Countries are the ISO-3166-1 alpha-2 country codes this selector matches,
+                            e.g. "VN".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        devicePostures:
+                          description: |-
+                            DevicePostures are the Cloudflare device posture integration UIDs the
+                            client device must satisfy.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emailDomains:
+                          description: EmailDomains are the domains whose addresses
+                            this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emails:
+                          description: Emails are the addresses this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        everyone:
+                          description: |-
+                            Everyone selects every identity. True matches anyone; false and unset
+                            select no one.
+                          type: boolean
+                        githubOrgs:
+                          description: |-
+                            GitHubOrgs select members of a GitHub organization, optionally narrowed
+                            to one team.
+                          items:
+                            description: |-
+                              GitHubOrgRef selects the members of a GitHub organization, or of one team in
+                              it, as seen through a Cloudflare Access identity provider.
+                            properties:
+                              identityProviderId:
+                                description: |-
+                                  IdentityProviderID is the Cloudflare Access identity provider that
+                                  federates GitHub. Access requires it.
+                                minLength: 1
+                                type: string
+                              org:
+                                description: Org is the GitHub organization name.
+                                minLength: 1
+                                type: string
+                              team:
+                                description: |-
+                                  Team narrows the selector to one team of Org. Empty selects every member
+                                  of the organization.
+                                type: string
+                            required:
+                            - identityProviderId
+                            - org
+                            type: object
+                          type: array
+                        ipRanges:
+                          description: IPRanges are the CIDR blocks this selector
+                            matches, e.g. "10.0.0.0/8".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        loginMethods:
+                          description: |-
+                            LoginMethods are the Cloudflare Access identity provider IDs this
+                            selector matches: the identity must have logged in through one of them.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        raw:
+                          description: |-
+                            Raw is the escape hatch for selector dimensions Cloudflare supports but
+                            this API does not model yet, such as WARP, Gateway, OIDC claims and user
+                            risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
+                            passed verbatim into the Access term list. Advanced and unstable.
+                          items:
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        serviceTokens:
+                          description: |-
+                            ServiceTokens are the Cloudflare Access service token client IDs this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        validCertificate:
+                          description: |-
+                            ValidCertificate matches identities presenting a client certificate
+                            issued by a configured mutual-TLS root. True matches; false and unset
+                            select no one.
+                          type: boolean
+                      type: object
+                    require:
+                      description: |-
+                        Require narrows the matched identities further, AND-ed together: every
+                        requirement must hold in addition to the include. On its own it admits no
+                        one.
+                      properties:
+                        accessGroups:
+                          description: AccessGroups are the Cloudflare Access group
+                            IDs this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        anyValidServiceToken:
+                          description: |-
+                            AnyValidServiceToken matches any service token Cloudflare Access knows,
+                            without naming the client IDs. True matches; false and unset select no
+                            one.
+                          type: boolean
+                        authMethod:
+                          description: |-
+                            AuthMethod is the authentication method the identity must have used, e.g.
+                            "mfa". Empty matches anything.
+                          type: string
+                        certificateCommonNames:
+                          description: |-
+                            CertificateCommonNames are the client certificate common names this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        countries:
+                          description: |-
+                            Countries are the ISO-3166-1 alpha-2 country codes this selector matches,
+                            e.g. "VN".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        devicePostures:
+                          description: |-
+                            DevicePostures are the Cloudflare device posture integration UIDs the
+                            client device must satisfy.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emailDomains:
+                          description: EmailDomains are the domains whose addresses
+                            this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        emails:
+                          description: Emails are the addresses this selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        everyone:
+                          description: |-
+                            Everyone selects every identity. True matches anyone; false and unset
+                            select no one.
+                          type: boolean
+                        githubOrgs:
+                          description: |-
+                            GitHubOrgs select members of a GitHub organization, optionally narrowed
+                            to one team.
+                          items:
+                            description: |-
+                              GitHubOrgRef selects the members of a GitHub organization, or of one team in
+                              it, as seen through a Cloudflare Access identity provider.
+                            properties:
+                              identityProviderId:
+                                description: |-
+                                  IdentityProviderID is the Cloudflare Access identity provider that
+                                  federates GitHub. Access requires it.
+                                minLength: 1
+                                type: string
+                              org:
+                                description: Org is the GitHub organization name.
+                                minLength: 1
+                                type: string
+                              team:
+                                description: |-
+                                  Team narrows the selector to one team of Org. Empty selects every member
+                                  of the organization.
+                                type: string
+                            required:
+                            - identityProviderId
+                            - org
+                            type: object
+                          type: array
+                        ipRanges:
+                          description: IPRanges are the CIDR blocks this selector
+                            matches, e.g. "10.0.0.0/8".
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        loginMethods:
+                          description: |-
+                            LoginMethods are the Cloudflare Access identity provider IDs this
+                            selector matches: the identity must have logged in through one of them.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        raw:
+                          description: |-
+                            Raw is the escape hatch for selector dimensions Cloudflare supports but
+                            this API does not model yet, such as WARP, Gateway, OIDC claims and user
+                            risk score. Each entry is an object literal, e.g. {"gateway":{"id":"g1"}},
+                            passed verbatim into the Access term list. Advanced and unstable.
+                          items:
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        serviceTokens:
+                          description: |-
+                            ServiceTokens are the Cloudflare Access service token client IDs this
+                            selector matches.
+                          items:
+                            minLength: 1
+                            type: string
+                          type: array
+                        validCertificate:
+                          description: |-
+                            ValidCertificate matches identities presenting a client certificate
+                            issued by a configured mutual-TLS root. True matches; false and unset
+                            select no one.
+                          type: boolean
+                      type: object
                     serviceTokens:
                       description: |-
                         ServiceTokens are the Cloudflare Access service token client IDs this
@@ -92,11 +626,21 @@ spec:
                   type: object
                 minItems: 1
                 type: array
+              sameSiteCookieAttribute:
+                description: |-
+                  SameSiteCookieAttribute sets the SameSite value of the Access session
+                  cookie: "strict", "lax" or "none".
+                type: string
               sessionDuration:
                 description: |-
                   SessionDuration overrides how long an Access session lasts. Empty uses
                   the controller default.
                 type: string
+              skipInterstitial:
+                description: |-
+                  SkipInterstitial skips the Access "you are about to visit" interstitial
+                  before the application loads.
+                type: boolean
               targetRefs:
                 description: |-
                   TargetRefs name the resources this policy protects. They must live in the
