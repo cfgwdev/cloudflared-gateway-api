@@ -36,6 +36,7 @@ type rootCmdFlags struct {
 	logLevel                   int
 	cloudflareAPIToken         string
 	cloudflareAccountId        string
+	cloudflareDryRun           bool
 	namespace                  string
 	cloudflaredProtocol        string
 	cloudflaredExtraArgs       []string
@@ -99,6 +100,7 @@ func main() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			options.cloudflareAPIToken = viper.GetString("cloudflare-api-token")
 			options.cloudflareAccountId = viper.GetString("cloudflare-account-id")
+			options.cloudflareDryRun = viper.GetBool("cloudflare-dry-run")
 			options.logLevel = viper.GetInt("log-level")
 			options.namespace = viper.GetString("namespace")
 			options.cloudflaredProtocol = viper.GetString("cloudflared-protocol")
@@ -164,16 +166,25 @@ func main() {
 
 			// Without credentials the controller can accept GatewayClasses but
 			// provision nothing, which reads as a healthy install until a user
-			// wonders why no Gateway ever programs. Refuse to start instead.
-			if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
-				logger.Error(nil, "cloudflare-api-token and cloudflare-account-id are required to provision Gateways")
-				os.Exit(1)
-			}
+			// wonders why no Gateway ever programs. Refuse to start instead —
+			// unless the operator asked for a dry run, which exists so the data
+			// plane can be exercised without a Cloudflare account.
+			var provisioner gateway.CloudflareProvisioner
+			if options.cloudflareDryRun {
+				logger.Info("cloudflare-dry-run: no tunnel or DNS record is created; this mode is for testing the data plane only")
+				provisioner = gateway.NoopProvisioner{}
+			} else {
+				if options.cloudflareAPIToken == "" || options.cloudflareAccountId == "" {
+					logger.Error(nil, "cloudflare-api-token and cloudflare-account-id are required to provision Gateways")
+					os.Exit(1)
+				}
 
-			cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
-			if err != nil {
-				logger.Error(err, "unable to build cloudflare client")
-				os.Exit(1)
+				cfClient, err := cloudflare.NewWithAPIToken(options.cloudflareAPIToken)
+				if err != nil {
+					logger.Error(err, "unable to build cloudflare client")
+					os.Exit(1)
+				}
+				provisioner = gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
 			}
 
 			customization, customizationHash, err := controller.LoadCloudflaredDeploymentConfig(options.cloudflaredDeploymentConfig)
@@ -188,8 +199,6 @@ func main() {
 				os.Exit(1)
 			}
 			gateway.SetClusterIdentity(identity)
-
-			provisioner := gateway.NewCloudflareProvisioner(logger.WithName("cloudflare"), cfClient, options.cloudflareAccountId, options.dnsCommentTemplate)
 
 			if err := (&gateway.GatewayReconciler{
 				Client:                       mgr.GetClient(),
@@ -233,6 +242,7 @@ func main() {
 	rootCommand.PersistentFlags().IntVarP(&options.logLevel, "log-level", "v", options.logLevel, "numeric log level")
 	rootCommand.PersistentFlags().StringVar(&options.cloudflareAPIToken, "cloudflare-api-token", options.cloudflareAPIToken, "cloudflare api token")
 	rootCommand.PersistentFlags().StringVar(&options.cloudflareAccountId, "cloudflare-account-id", options.cloudflareAccountId, "cloudflare account id")
+	rootCommand.PersistentFlags().BoolVar(&options.cloudflareDryRun, "cloudflare-dry-run", options.cloudflareDryRun, "provision without contacting Cloudflare; for testing the data plane, never for production")
 	rootCommand.PersistentFlags().StringVar(&options.namespace, "namespace", options.namespace, "namespace to execute cloudflared connector")
 	rootCommand.PersistentFlags().StringVar(&options.cloudflaredProtocol, "cloudflared-protocol", options.cloudflaredProtocol, "cloudflared protocol")
 	rootCommand.PersistentFlags().StringSliceVar(&options.cloudflaredExtraArgs, "cloudflared-extra-args", options.cloudflaredExtraArgs, "extra arguments to pass to cloudflared")

@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -91,4 +92,76 @@ func gatewayFixture(namespace string, name string) *gatewayv1.Gateway {
 			}},
 		},
 	}
+}
+
+// The proxy is a real binary that needs to know which table to watch, and it runs
+// under its own identity so the chart's controller permissions are not handed to
+// a pod serving traffic.
+func TestProxyDeploymentUsesRealImageAndArgs(t *testing.T) {
+	gw := gatewayFixture("team-a", "edge")
+	gw.UID = "gateway-uid"
+
+	deployment := gateway.ProxyDeployment(gw, "ghcr.io/cfgwdev/cfgw-proxy:v0", 1)
+
+	require.Len(t, deployment.Spec.Template.Spec.Containers, 1)
+	container := deployment.Spec.Template.Spec.Containers[0]
+
+	assert.Contains(t, container.Args, "--route-table-namespace=team-a")
+	assert.Contains(t, container.Args, "--route-table-name="+gateway.RouteTableName(gw))
+	assert.Equal(t, gateway.ProxyName(gw), deployment.Spec.Template.Spec.ServiceAccountName,
+		"the proxy reads a namespaced object, so it gets its own ServiceAccount")
+}
+
+// Readiness must mean "there is something to serve": the process being up is not
+// enough, because a proxy without a table answers 404 for every request.
+func TestProxyReadinessReflectsTheLoadedTable(t *testing.T) {
+	gw := gatewayFixture("team-a", "edge")
+
+	container := gateway.ProxyDeployment(gw, "ghcr.io/cfgwdev/cfgw-proxy:v0", 1).Spec.Template.Spec.Containers[0]
+
+	require.NotNil(t, container.ReadinessProbe)
+	require.NotNil(t, container.ReadinessProbe.HTTPGet, "readiness must be the proxy's /readyz, not a bare TCP connect")
+	assert.Equal(t, "/readyz", container.ReadinessProbe.HTTPGet.Path)
+	assert.Equal(t, intstr.FromString("admin"), container.ReadinessProbe.HTTPGet.Port)
+
+	require.NotNil(t, container.LivenessProbe)
+	require.NotNil(t, container.LivenessProbe.HTTPGet)
+	assert.Equal(t, "/healthz", container.LivenessProbe.HTTPGet.Path)
+
+	var adminExposed bool
+	for _, port := range container.Ports {
+		if port.Name == "admin" && port.ContainerPort == 8081 {
+			adminExposed = true
+		}
+	}
+	assert.True(t, adminExposed, "the probe port has to be exposed by the container")
+}
+
+func TestProxyServiceAccountOwnedAndNamed(t *testing.T) {
+	gw := gatewayFixture("team-a", "edge")
+	gw.UID = "gateway-uid"
+
+	account := gateway.ProxyServiceAccount(gw)
+
+	assert.Equal(t, gateway.ProxyName(gw), account.Name)
+	assert.Equal(t, "team-a", account.Namespace)
+	require.Len(t, account.OwnerReferences, 1)
+	assert.Equal(t, gw.UID, account.OwnerReferences[0].UID)
+}
+
+func TestProxyRoleBindingGrantsRouteTableReads(t *testing.T) {
+	gw := gatewayFixture("team-a", "edge")
+	gw.UID = "gateway-uid"
+
+	binding := gateway.ProxyRoleBinding(gw)
+
+	assert.Equal(t, gateway.ProxyName(gw), binding.Name)
+	assert.Equal(t, gateway.ProxyClusterRoleName, binding.RoleRef.Name)
+	assert.Equal(t, "ClusterRole", binding.RoleRef.Kind)
+	require.Len(t, binding.Subjects, 1)
+	assert.Equal(t, gateway.ProxyName(gw), binding.Subjects[0].Name)
+	assert.Equal(t, "team-a", binding.Subjects[0].Namespace)
+	assert.Equal(t, "ServiceAccount", binding.Subjects[0].Kind)
+	require.Len(t, binding.OwnerReferences, 1)
+	assert.Equal(t, gw.UID, binding.OwnerReferences[0].UID)
 }

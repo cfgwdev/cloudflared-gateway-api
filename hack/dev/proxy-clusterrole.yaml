@@ -1,0 +1,16 @@
+# The per-Gateway proxy reads exactly one RouteTable. Its RoleBinding lives in the
+# Gateway namespace and points here, so this ClusterRole has to exist for `make dev`
+# to produce a working data plane at all.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cfgw-proxy
+rules:
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - routetables
+    verbs:
+      - get
+      - list
+      - watch

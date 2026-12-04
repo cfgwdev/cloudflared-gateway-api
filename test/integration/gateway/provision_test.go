@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -126,6 +127,10 @@ func TestTeardownDeletesRemoteStateBeforeFinalizer(t *testing.T) {
 	assert.Equal(t, []string{"teardown-default.example.com"}, provisioner.removedHostnames(),
 		"teardown must remove the address it published")
 	assert.Empty(t, getGatewayOrNil(t, "teardown").Finalizers, "the finalizer must be released once the tunnel is gone")
+
+	table := &cfgwv1.RouteTable{}
+	err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.RouteTableName(gw)}, table)
+	assert.True(t, apierrors.IsNotFound(err), "teardown must remove the routing table, not leave it to a garbage collector")
 }
 
 // A Cloudflare outage during teardown must keep the finalizer and retry: dropping
@@ -603,4 +608,93 @@ func TestHostnameConflictDoesNotUnprogramGateway(t *testing.T) {
 	require.NotEmpty(t, recorded, "the conflict was not reported as an event")
 	assert.Equal(t, "DNSConflict", recorded[0].reason)
 	assert.Contains(t, recorded[0].note, "shop.example.com")
+}
+
+// The RouteTable is the only contract the proxy reads, so a reconciled Gateway
+// must always have written one, owned by it and already in precedence order.
+func TestRouteTableWrittenForGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-routetable", "test-routetable-config", "example.com")
+	gw := createGateway(t, "test-routetable", "rt-gw")
+	createBackendService(t, "default", "app")
+
+	exact := createRoute(t, "default", "exact-route", types.NamespacedName{Name: "rt-gw"})
+	exact.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{
+		Path: &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchExact), Value: ptr.To("/api")},
+	}}
+	require.NoError(t, k8sClient.Update(testCtx, exact), "give the route an exact match")
+	reconcileRoute(t, "default", "exact-route")
+
+	prefix := createRoute(t, "default", "prefix-route", types.NamespacedName{Name: "rt-gw"})
+	prefix.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{
+		Path: &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchPathPrefix), Value: ptr.To("/api")},
+	}}
+	require.NoError(t, k8sClient.Update(testCtx, prefix), "give the route a prefix match")
+	reconcileRoute(t, "default", "prefix-route")
+
+	reconcileWith(t, reconciler, "rt-gw")
+	reconcileWith(t, reconciler, "rt-gw")
+
+	table := getRouteTable(t, "default", gateway.RouteTableName(gw))
+	assertOwnedByGateway(t, table, gw)
+	require.Len(t, table.Spec.Rules, 2)
+	assert.Equal(t, string(gatewayv1.PathMatchExact), table.Spec.Rules[0].Match.PathType)
+	assert.Equal(t, string(gatewayv1.PathMatchPathPrefix), table.Spec.Rules[1].Match.PathType)
+	assert.Equal(t, "http://app.default.svc.cluster.local:80", table.Spec.Rules[0].Backends[0].Target)
+}
+
+func getRouteTable(t *testing.T, namespace string, name string) *cfgwv1.RouteTable {
+	t.Helper()
+
+	table := &cfgwv1.RouteTable{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, table), "get RouteTable %q", name)
+	return table
+}
+
+// The proxy pod cannot read its RouteTable without an identity and a binding, and
+// both must be owned by the Gateway so they disappear with it.
+func TestProvisionCreatesProxyIdentity(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	createGatewayClassWithDomain(t, "test-proxy-identity", "test-proxy-identity-config", "example.com")
+	gw := createGateway(t, "test-proxy-identity", "identity")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "identity")
+	reconcileWith(t, reconciler, "identity")
+
+	account := &corev1.ServiceAccount{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.ProxyName(gw)}, account))
+	assertOwnedByGateway(t, account, gw)
+
+	binding := &rbacv1.RoleBinding{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.ProxyName(gw)}, binding))
+	assertOwnedByGateway(t, binding, gw)
+	assert.Equal(t, gateway.ProxyClusterRoleName, binding.RoleRef.Name)
+	require.Len(t, binding.Subjects, 1)
+	assert.Equal(t, gateway.ProxyName(gw), binding.Subjects[0].Name)
+}
+
+// The RouteTable is regenerated from the routes, so deleting it must not take the
+// data plane down until an unrelated event happens to fire.
+func TestRouteTableIsRebuiltWhenDeleted(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	createGatewayClassWithDomain(t, "test-routetable", "test-routetable-config", "example.com")
+	createGateway(t, "test-routetable", "rebuilt")
+
+	reconciler := newGatewayReconciler(provisioner)
+	reconcileWith(t, reconciler, "rebuilt")
+	reconcileWith(t, reconciler, "rebuilt")
+
+	table := &cfgwv1.RouteTable{}
+	key := types.NamespacedName{Namespace: "default", Name: gateway.RouteTableName(&gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "rebuilt", Namespace: "default"}})}
+	require.NoError(t, k8sClient.Get(testCtx, key, table))
+	require.NoError(t, k8sClient.Delete(testCtx, table))
+
+	reconcileWith(t, reconciler, "rebuilt")
+
+	require.Eventually(t, func() bool {
+		return k8sClient.Get(testCtx, key, &cfgwv1.RouteTable{}) == nil
+	}, waitTimeout, waitInterval, "the route table must come back after a delete")
 }

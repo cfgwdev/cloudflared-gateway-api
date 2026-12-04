@@ -1,3 +1,6 @@
+PROXY_IMAGE ?= ghcr.io/cfgwdev/cfgw-proxy:dev
+CONFORMANCE_GATEWAY_CLASS ?= cfgw
+CONFORMANCE_REPORT ?= conformance-report.yaml
 E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
 ENVTEST_K8S_VERSION ?= 1.37.0
 
@@ -26,9 +29,18 @@ integration-test: setup-envtest
 	envtest_assets="$$(setup-envtest use $(ENVTEST_K8S_VERSION) -p path)"; \
 	KUBEBUILDER_ASSETS="$$envtest_assets" CGO_ENABLED=1 go test -race -v -coverpkg=./... -coverprofile ./test/integration/cover.out ./test/integration/...
 
+.PHONY: proxy-image
+proxy-image:
+	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build -t $(PROXY_IMAGE) -f ./build/proxy/Dockerfile .
+
 .PHONY: e2e-image
 e2e-image:
 	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build --build-arg COVER=1 --build-arg RUNTIME_BASE=gcr.io/distroless/base-debian12:debug-nonroot -t $(E2E_CONTROLLER_IMAGE) -f ./image/cloudflare-tunnel-ingress-controller/Dockerfile .
+
+.PHONY: conformance-test
+conformance-test:
+	go test ./test/conformance -timeout 60m -args \
+	  --gateway-class=$(CONFORMANCE_GATEWAY_CLASS) --report-output=$(CONFORMANCE_REPORT)
 
 .PHONY: e2e
 e2e: e2e-image
@@ -45,10 +57,11 @@ setup-envtest:
 manifests:
 	controller-gen object paths=./apis/...
 	controller-gen crd paths=./apis/... output:crd:artifacts:config=config/crd/bases
-	{ echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
-	  echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
-	  cat config/crd/bases/cfgw.dev_gatewayclassconfigs.yaml; } \
-	  > helm/cloudflare-tunnel-ingress-controller/crds/cfgw.dev_gatewayclassconfigs.yaml
+	@for crd in config/crd/bases/*.yaml; do \
+	  { echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
+	    echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
+	    cat "$$crd"; } > "helm/cloudflare-tunnel-ingress-controller/crds/$$(basename $$crd)"; \
+	done
 
 # Compile the Grafana dashboards from jsonnet sources into plain files
 # under mixin/dist. Requires the jsonnet binary.

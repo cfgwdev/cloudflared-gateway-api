@@ -1,0 +1,15 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cfgw-proxy
+  labels:
+    {{- include "cloudflare-tunnel-ingress-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - routetables
+    verbs:
+      - get
+      - list
+      - watch

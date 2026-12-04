@@ -42,10 +42,11 @@ func SetClusterIdentity(identity string) {
 func TunnelNamePrefix() string { return tunnelNamePrefix + clusterTag + "-" }
 
 const (
-	tunnelNamePrefix    = "cfgw-gw-"
-	connectorNamePrefix = "cfgw-cloudflared-"
-	proxyNamePrefix     = "cfgw-proxy-"
-	tokenSecretPrefix   = "cfgw-token-"
+	tunnelNamePrefix     = "cfgw-gw-"
+	connectorNamePrefix  = "cfgw-cloudflared-"
+	proxyNamePrefix      = "cfgw-proxy-"
+	routeTableNamePrefix = "cfgw-routes-"
+	tokenSecretPrefix    = "cfgw-token-"
 )
 
 // TunnelName is the Cloudflare tunnel name of gw. The namespace is part of it
@@ -69,6 +70,13 @@ func ProxyName(gw *gatewayv1.Gateway) string {
 // TokenSecretName is the name of the Secret holding the tunnel token of gw.
 func TokenSecretName(gw *gatewayv1.Gateway) string {
 	return plainName(tokenSecretPrefix, gw.Name, gw)
+}
+
+// RouteTableName is the name of the routing table the proxy of gw watches. It is
+// derived from the Gateway exactly like the other per-Gateway objects, so two
+// Gateways can never share one table.
+func RouteTableName(gw *gatewayv1.Gateway) string {
+	return plainName(routeTableNamePrefix, gw.Name, gw)
 }
 
 // GatewayLabels are the labels carried by every object this controller creates
