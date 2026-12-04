@@ -1,7 +1,8 @@
+CONTROLLER_IMAGE ?= ghcr.io/cfgwdev/cfgw-gateway-controller
 PROXY_IMAGE ?= ghcr.io/cfgwdev/cfgw-proxy:dev
 CONFORMANCE_GATEWAY_CLASS ?= cfgw
 CONFORMANCE_REPORT ?= conformance-report.yaml
-E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
+E2E_CONTROLLER_IMAGE ?= cfgw-gateway-controller:e2e
 ENVTEST_K8S_VERSION ?= 1.37.0
 
 .PHONY: setup
@@ -11,11 +12,11 @@ setup:
 
 .PHONY: dev
 dev: setup
-	skaffold dev --namespace cloudflare-tunnel-ingress-controller-dev --cache-artifacts=false
+	skaffold dev --namespace cfgw-gateway-controller-dev --cache-artifacts=false
 
 .PHONY: image
 image:
-	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build -t ghcr.io/strrl/cloudflare-tunnel-ingress-controller -f ./image/cloudflare-tunnel-ingress-controller/Dockerfile . 
+	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build -t $(CONTROLLER_IMAGE) -f ./image/cfgw-gateway-controller/Dockerfile . 
 
 .PHONY: unit-test
 unit-test:
@@ -35,7 +36,7 @@ proxy-image:
 
 .PHONY: e2e-image
 e2e-image:
-	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build --build-arg COVER=1 --build-arg RUNTIME_BASE=gcr.io/distroless/base-debian12:debug-nonroot -t $(E2E_CONTROLLER_IMAGE) -f ./image/cloudflare-tunnel-ingress-controller/Dockerfile .
+	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build --build-arg COVER=1 --build-arg RUNTIME_BASE=gcr.io/distroless/base-debian12:debug-nonroot -t $(E2E_CONTROLLER_IMAGE) -f ./image/cfgw-gateway-controller/Dockerfile .
 
 .PHONY: conformance-test
 conformance-test:
@@ -60,7 +61,7 @@ manifests:
 	@for crd in config/crd/bases/*.yaml; do \
 	  { echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
 	    echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
-	    cat "$$crd"; } > "helm/cloudflare-tunnel-ingress-controller/crds/$$(basename $$crd)"; \
+	    cat "$$crd"; } > "helm/cfgw-gateway-controller/crds/$$(basename $$crd)"; \
 	done
 
 # Compile the Grafana dashboards from jsonnet sources into plain files

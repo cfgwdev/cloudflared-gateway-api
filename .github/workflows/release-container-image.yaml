@@ -25,7 +25,7 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/${{ steps.lowercase.outputs.owner }}/cloudflare-tunnel-ingress-controller
+            ghcr.io/${{ steps.lowercase.outputs.owner }}/cfgw-gateway-controller
           tags: |
             type=ref,event=branch,enable=${{ github.ref_name != 'main' }},suffix=-{{sha}},format=lowercase
             type=ref,event=pr,prefix=pr-,suffix=-{{sha}},format=lowercase
@@ -52,10 +52,10 @@ jobs:
       - name: Build and push AMD64
         uses: docker/build-push-action@v7
         with:
-          file: image/cloudflare-tunnel-ingress-controller/Dockerfile
+          file: image/cfgw-gateway-controller/Dockerfile
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-amd64
+          tags: ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-amd64
           labels: ${{ needs.metadata.outputs.labels }}
 
   build-arm64:
@@ -80,10 +80,10 @@ jobs:
       - name: Build and push ARM64
         uses: docker/build-push-action@v7
         with:
-          file: image/cloudflare-tunnel-ingress-controller/Dockerfile
+          file: image/cfgw-gateway-controller/Dockerfile
           platforms: linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-arm64
+          tags: ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-arm64
           labels: ${{ needs.metadata.outputs.labels }}
 
   create-manifest:
@@ -100,15 +100,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create and push manifest
         run: |
-          docker buildx imagetools create -t ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }} \
-            ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-amd64 \
-            ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-arm64
+          docker buildx imagetools create -t ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }} \
+            ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-amd64 \
+            ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-arm64
 
           # Create additional tags from metadata
           for tag in $(echo "${{ needs.metadata.outputs.tags }}" | tr '\n' ' '); do
             if [[ $tag != *":${{ needs.metadata.outputs.version }}" ]]; then
               docker buildx imagetools create -t $tag \
-                ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-amd64 \
-                ghcr.io/${{ needs.metadata.outputs.owner }}/cloudflare-tunnel-ingress-controller:${{ needs.metadata.outputs.version }}-arm64
+                ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-amd64 \
+                ghcr.io/${{ needs.metadata.outputs.owner }}/cfgw-gateway-controller:${{ needs.metadata.outputs.version }}-arm64
             fi
           done

@@ -1,12 +1,12 @@
 apiVersion: skaffold/v4beta5
 kind: Config
 metadata:
-  name: cloudflare-tunnel-ingress-controller
+  name: cfgw-gateway-controller
 build:
   artifacts:
-    - image: cloudflare-tunnel-ingress-controller
+    - image: cfgw-gateway-controller
       docker:
-        dockerfile: image/cloudflare-tunnel-ingress-controller/Dockerfile
+        dockerfile: image/cfgw-gateway-controller/Dockerfile
         noCache: false
         pullParent: false
         squash: false

@@ -5,7 +5,7 @@ metadata:
   name: controlled-cloudflared-connector-headless
   labels:
     app.kubernetes.io/component: controlled-cloudflared
-    {{- include "cloudflare-tunnel-ingress-controller.labels" . | nindent 4 }}
+    {{- include "cfgw-gateway-controller.labels" . | nindent 4 }}
   annotations:
     {{- if not .Values.serviceMonitor.create }}
     prometheus.io/scrape: "true"
@@ -19,4 +19,4 @@ spec:
   clusterIP: None
   selector:
     app: controlled-cloudflared-connector
-    strrl.dev/cloudflare-tunnel-ingress-controller: controlled-cloudflared-connector
+    cfgw.dev/connector: controlled-cloudflared-connector

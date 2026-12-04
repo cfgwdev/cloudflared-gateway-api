@@ -3,7 +3,7 @@ kind: ClusterRole
 metadata:
   name: cfgw-proxy
   labels:
-    {{- include "cloudflare-tunnel-ingress-controller.labels" . | nindent 4 }}
+    {{- include "cfgw-gateway-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups:
       - cfgw.dev

@@ -2,21 +2,21 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: cloudflare-tunnel-ingress-controller
-  namespace: cloudflare-tunnel-ingress-controller-dev
+  name: cfgw-gateway-controller
+  namespace: cfgw-gateway-controller-dev
   labels:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 spec:
   clusterIP: None
   selector:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: cloudflare-tunnel-ingress-controller
+  name: cfgw-gateway-controller
   labels:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 rules:
   - apiGroups:
       - ""
@@ -174,53 +174,53 @@ rules:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: cloudflare-tunnel-ingress-controller
-  namespace: cloudflare-tunnel-ingress-controller-dev
+  name: cfgw-gateway-controller
+  namespace: cfgw-gateway-controller-dev
   labels:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: cloudflare-tunnel-ingress-controller
+  name: cfgw-gateway-controller
   labels:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: cloudflare-tunnel-ingress-controller
+  name: cfgw-gateway-controller
 subjects:
-  - name: cloudflare-tunnel-ingress-controller
+  - name: cfgw-gateway-controller
     kind: ServiceAccount
     # hardcoded namespace for dev
-    namespace: cloudflare-tunnel-ingress-controller-dev
+    namespace: cfgw-gateway-controller-dev
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: cloudflare-tunnel-ingress-controller
-  namespace: cloudflare-tunnel-ingress-controller-dev
+  name: cfgw-gateway-controller
+  namespace: cfgw-gateway-controller-dev
   labels:
-    app: cloudflare-tunnel-ingress-controller
+    app: cfgw-gateway-controller
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: cloudflare-tunnel-ingress-controller
+      app: cfgw-gateway-controller
   template:
     metadata:
       labels:
-        app: cloudflare-tunnel-ingress-controller
+        app: cfgw-gateway-controller
     spec:
       volumes:
         - name: cloudflare-api-token
           secret:
             secretName: cloudflare-api
       containers:
-        - name: cloudflare-tunnel-ingress-controller
-          image: cloudflare-tunnel-ingress-controller
+        - name: cfgw-gateway-controller
+          image: cfgw-gateway-controller
           command:
-            - cloudflare-tunnel-ingress-controller
+            - cfgw-gateway-controller
             - -v=10
             - --cloudflare-api-token=$(CLOUDFLARE_API_TOKEN)
             - --cloudflare-account-id=$(CLOUDFLARE_ACCOUNT_ID)
@@ -246,4 +246,4 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-      serviceAccountName: cloudflare-tunnel-ingress-controller
+      serviceAccountName: cfgw-gateway-controller

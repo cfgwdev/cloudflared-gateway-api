@@ -86,7 +86,7 @@ func main() {
 		cloudflaredImagePullPolicy: "IfNotPresent",
 		cloudflaredReplicaCount:    1,
 		clusterDomain:              "cluster.local",
-		dnsCommentTemplate:         "managed by cloudflare-tunnel-ingress-controller, tunnel [{{.TunnelName}}]",
+		dnsCommentTemplate:         "managed by cfgw-gateway-controller, tunnel [{{.TunnelName}}]",
 		proxyImage:                 "ghcr.io/cfgwdev/cfgw-proxy:dev",
 		proxyReplicas:              1,
 		metricsBindAddress:         ":9090",
@@ -142,7 +142,7 @@ func main() {
 				},
 				HealthProbeBindAddress:  options.healthProbeBindAddress,
 				LeaderElection:          options.leaderElect,
-				LeaderElectionID:        "cloudflare-tunnel-ingress-controller.strrl.dev",
+				LeaderElectionID:        "cfgw-gateway-controller.strrl.dev",
 				LeaderElectionNamespace: options.namespace,
 			})
 			if err != nil {

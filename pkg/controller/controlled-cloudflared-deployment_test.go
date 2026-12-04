@@ -120,8 +120,8 @@ func TestControlledCloudflaredDeploymentBuildCustomization(t *testing.T) {
 				Replicas: 1,
 				Customization: &CloudflaredDeploymentConfig{
 					PodLabels: map[string]string{
-						"app": "hijacked",
-						"strrl.dev/cloudflare-tunnel-ingress-controller": "hijacked",
+						"app":                "hijacked",
+						"cfgw.dev/connector": "hijacked",
 					},
 					PodAnnotations: map[string]string{
 						tunnelTokenSecretVersionAnnotation: "hijacked",
@@ -133,7 +133,7 @@ func TestControlledCloudflaredDeploymentBuildCustomization(t *testing.T) {
 
 		labels := deployment.Spec.Template.Labels
 		assert.Equal(t, "controlled-cloudflared-connector", labels["app"])
-		assert.Equal(t, "controlled-cloudflared-connector", labels["strrl.dev/cloudflare-tunnel-ingress-controller"])
+		assert.Equal(t, "controlled-cloudflared-connector", labels["cfgw.dev/connector"])
 		assert.Equal(t, "42", deployment.Spec.Template.Annotations[tunnelTokenSecretVersionAnnotation])
 	})
 }

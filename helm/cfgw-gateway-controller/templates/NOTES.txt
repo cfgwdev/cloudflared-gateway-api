@@ -1,8 +1,8 @@
-Thank you for installing cloudflare-tunnel-ingress-controller! 🎉
+Thank you for installing cfgw-gateway-controller! 🎉
 
 Next steps:
   1. Verify the controller is running:
-     kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "cloudflare-tunnel-ingress-controller.name" . }}
+     kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "cfgw-gateway-controller.name" . }}
   2. Note that this release is the Gateway API foundation: the controller reconciles GatewayClasses only and does not serve traffic yet. Gateway and HTTPRoute support arrives in a later release.
 
 We want to make the controller even better for you. Please share your experience in our short community survey:

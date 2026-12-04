@@ -56,15 +56,15 @@ Pre-commit hooks are managed via [prek](https://prek.j178.dev/) (configured in `
 - `--cloudflare-account-id`: Cloudflare account ID
 - `--cloudflare-tunnel-name`: Name of the Cloudflare tunnel to manage
 - `--ingress-class`: Ingress class name (default: "cloudflare-tunnel")
-- `--controller-class`: Controller class name (default: "strrl.dev/cloudflare-tunnel-ingress-controller")
+- `--controller-class`: Controller class name (default: "cfgw.dev/connector")
 - `--namespace`: Namespace to execute cloudflared connector (default: "default")
 
 ### Supported Annotations
-- `cloudflare-tunnel-ingress-controller.strrl.dev/proxy-ssl-verify`: Enable/disable SSL verification ("on" or "off", default: "off")
-- `cloudflare-tunnel-ingress-controller.strrl.dev/backend-protocol`: Backend protocol (default: "http")
-- `cloudflare-tunnel-ingress-controller.strrl.dev/http-host-header`: Set HTTP Host header for the local webserver
-- `cloudflare-tunnel-ingress-controller.strrl.dev/origin-server-name`: Hostname on the origin server certificate
-- `cloudflare-tunnel-ingress-controller.strrl.dev/disable-dns-management`: Disable Cloudflare DNS record (CNAME/TXT) management for the ingress while still configuring the tunnel ingress rule, so DNS can be delegated to an external system such as external-dns or a Cloudflare Load Balancer ("true" or "false", default "false")
+- `cfgw-gateway-controller.strrl.dev/proxy-ssl-verify`: Enable/disable SSL verification ("on" or "off", default: "off")
+- `cfgw-gateway-controller.strrl.dev/backend-protocol`: Backend protocol (default: "http")
+- `cfgw-gateway-controller.strrl.dev/http-host-header`: Set HTTP Host header for the local webserver
+- `cfgw-gateway-controller.strrl.dev/origin-server-name`: Hostname on the origin server certificate
+- `cfgw-gateway-controller.strrl.dev/disable-dns-management`: Disable Cloudflare DNS record (CNAME/TXT) management for the ingress while still configuring the tunnel ingress rule, so DNS can be delegated to an external system such as external-dns or a Cloudflare Load Balancer ("true" or "false", default "false")
 - Origin request settings mapping to cloudflared `originRequest` fields (see `pkg/controller/well_known_annotations.go`): `connect-timeout`, `tls-timeout`, `tcp-keepalive`, `no-happy-eyeballs`, `keepalive-connections`, `keepalive-timeout`, `no-tls-verify`, `disable-chunked-encoding`, `http2-origin`
 
 ## Testing Strategy
@@ -77,4 +77,4 @@ Located in `test/integration/` using Ginkgo/Gomega framework with envtest for Ku
 
 ## Deployment
 
-Helm chart in `helm/cloudflare-tunnel-ingress-controller/`. Example dev configurations in `hack/dev/`.
+Helm chart in `helm/cfgw-gateway-controller/`. Example dev configurations in `hack/dev/`.

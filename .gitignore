@@ -20,7 +20,7 @@
 # Go workspace file
 go.work
 
-/cloudflare-tunnel-ingress-controller
+/cfgw-gateway-controller
 hack/dev/cloudflare-api.yaml
 
 # go test coverage report

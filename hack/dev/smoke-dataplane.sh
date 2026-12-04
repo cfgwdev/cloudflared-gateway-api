@@ -16,7 +16,7 @@ set -euo pipefail
 
 CLUSTER=${CLUSTER:-cfgw-smoke}
 GATEWAY_API_VERSION=${GATEWAY_API_VERSION:-v1.3.0}
-CONTROLLER_IMAGE=ghcr.io/cfgwdev/cloudflare-tunnel-ingress-controller:smoke
+CONTROLLER_IMAGE=ghcr.io/cfgwdev/cfgw-gateway-controller:smoke
 PROXY_IMAGE=ghcr.io/cfgwdev/cfgw-proxy:smoke
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
@@ -26,7 +26,7 @@ done
 
 echo "==> building images"
 cd "$ROOT"
-DOCKER_BUILDKIT=1 docker build -t "$CONTROLLER_IMAGE" -f image/cloudflare-tunnel-ingress-controller/Dockerfile .
+DOCKER_BUILDKIT=1 docker build -t "$CONTROLLER_IMAGE" -f image/cfgw-gateway-controller/Dockerfile .
 DOCKER_BUILDKIT=1 docker build -t "$PROXY_IMAGE" -f build/proxy/Dockerfile .
 
 echo "==> creating kind cluster $CLUSTER"
@@ -37,7 +37,7 @@ echo "==> installing Gateway API $GATEWAY_API_VERSION CRDs"
 kubectl apply -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
 
 echo "==> installing the chart"
-helm upgrade --install cfgw "$ROOT/helm/cloudflare-tunnel-ingress-controller" \
+helm upgrade --install cfgw "$ROOT/helm/cfgw-gateway-controller" \
   --namespace cfgw-system --create-namespace \
   --set image.repository="${CONTROLLER_IMAGE%:*}" --set image.tag="${CONTROLLER_IMAGE##*:}" \
   --set cloudflare.dryRun=true \

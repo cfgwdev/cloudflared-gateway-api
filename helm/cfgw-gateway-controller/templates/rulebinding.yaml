@@ -1,0 +1,14 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "cfgw-gateway-controller.fullname" . }}-controlled-cloudflared-connector
+  labels:
+    {{- include "cfgw-gateway-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "cfgw-gateway-controller.fullname" . }}-controlled-cloudflared-connector
+subjects:
+  - name: {{ include "cfgw-gateway-controller.serviceAccountName" . }}
+    kind: ServiceAccount
+    namespace: {{ .Release.Namespace | quote }}

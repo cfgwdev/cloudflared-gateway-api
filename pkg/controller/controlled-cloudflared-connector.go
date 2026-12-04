@@ -23,7 +23,7 @@ const connectorAppName = "controlled-cloudflared-connector"
 
 // connectorManagedByLabelKey marks resources owned by this controller; its
 // value is connectorAppName.
-const connectorManagedByLabelKey = "strrl.dev/cloudflare-tunnel-ingress-controller"
+const connectorManagedByLabelKey = "cfgw.dev/connector"
 
 // connectorLabels are the immutable labels identifying the managed cloudflared
 // connector resources; they also serve as the Deployment selector.

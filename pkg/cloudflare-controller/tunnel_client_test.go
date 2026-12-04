@@ -29,11 +29,11 @@ func TestRenderDNSComment(t *testing.T) {
 		},
 		{
 			name:         "default template renders correctly",
-			templateStr:  "managed by cloudflare-tunnel-ingress-controller, tunnel [{{.TunnelName}}]",
+			templateStr:  "managed by cfgw-gateway-controller, tunnel [{{.TunnelName}}]",
 			hostname:     "app.example.com",
 			tunnelName:   "my-tunnel",
 			tunnelId:     "abc-123",
-			wantContains: "managed by cloudflare-tunnel-ingress-controller, tunnel [my-tunnel]",
+			wantContains: "managed by cfgw-gateway-controller, tunnel [my-tunnel]",
 		},
 		{
 			name:         "template with all variables",
