@@ -13,11 +13,15 @@
 ## Prerequisites (gather before Task 1)
 
 - A **Cloudflare account** and a **zone you own** = `baseDomain` (e.g. `lab.example.com`). The zone's **"Always Use HTTPS"** and **automatic HTTPS rewrites** must be **OFF** (otherwise redirect tests see edge redirects they didn't ask for).
-- A Cloudflare **API token** with: `Zone:Zone:Read`, `Zone:DNS:Edit`, `Account:Cloudflare Tunnel:Edit`. And the **account ID**.
+- A Cloudflare **API token** with: `Zone:Zone:Read`, `Zone:DNS:Edit`, `Account:Cloudflare Tunnel:Edit`. And the **account ID**. The Cloudflare Access section at the end needs one more scope on the same token: `Account → Access: Apps and Policies → Edit`.
 - A cluster: `kind` for local/cluster-local tests; the same manifests work on a real cluster for edge tests. Know your cluster's `--cluster-domain` (default `cluster.local`).
 - Images built from this branch: controller (`make image`) and proxy (`make proxy-image`).
 
 > **Secrets hygiene:** put the API token only in a Kubernetes `Secret` (Task 2), never in a committed manifest or a flag in `deployment.yaml`. `hack/dev/cloudflare-api.example.yaml` is the template; copy it to an un-tracked file.
+>
+> Concretely: the dev install keeps it in the Secret `gateway/cloudflare-api`, keys `api-token` and `cloudflare-account-id` (the example file ships under a `cfgw-gateway-controller-dev` namespace and also carries an unused `cloudflare-tunnel-name` key — set the namespace to the controller's when you copy it), and the Deployment reads it through `secretKeyRef`. The token must never appear in a manifest, as a flag default, or pasted into a shell command. Add the Access scope in the Cloudflare dashboard, not in the repo.
+>
+> The Access scope is additive: a token without `Account → Access: Apps and Policies → Edit` keeps the tunnel, DNS and data plane working, because none of them call the Access API. It fails at the first `EnsureAccessApp` — the controller's first Access call, which lists the account's applications before it creates one — with a Cloudflare permission/`403` error, so the policy never reaches `Programmed=True` and nothing else is affected.
 
 ## Review Focus (what to watch for while validating)
 
@@ -188,8 +192,286 @@ Apply each as an HTTPRoute (or rule) and `curl` the expected result. Keep them i
 
 ---
 
+## Cloudflare Access (opt-in)
+
+An `AccessPolicy` names `HTTPRoute`s in its own namespace; for every hostname those routes serve through a Gateway this controller owns, it creates one self-hosted Cloudflare Access application. Turning it on is per hostname — no policy, no Access, and nothing above this section changes. Run these steps after Task 4, against a route that already answers through the edge, and keep the order: the teardown, conflict and deny-all steps deliberately leave the hostname unprotected or re-protected, so a skipped step makes the next one's expected result wrong.
+
+The commands below use the dev install's names (`demo` namespace, HTTPRoute `echo`, hostname `echo.0xk3m.dev`, controller namespace `gateway`). Substitute yours; if you save the manifests as files instead of piping them, keep them under `hack/dev/`.
+
+> **These steps create and delete a real Access application on the account.** Steps 4, 8 and 9 each provision one, Step 7 deletes one, and Step 9 ends with the hostname unprotected. On a shared account, pick a hostname nobody else depends on, and read the expected result before running each command — a skipped teardown leaves the hostname requiring login, and a half-run Step 9 leaves it open.
+
+- [ ] **Step 1: Install the AccessPolicy CRD**
+
+```bash
+kubectl apply -f config/crd/bases/          # now also accesspolicies.cfgw.dev
+kubectl wait --for=condition=Established crd/accesspolicies.cfgw.dev --timeout=60s
+```
+
+Expected: `customresourcedefinition.apiextensions.k8s.io/accesspolicies.cfgw.dev created`, then `condition met`. The chart ships the same file at `helm/cfgw-gateway-controller/crds/cfgw.dev_accesspolicies.yaml` if you install from the chart instead. `Error from server (NotFound)` on the `wait` means the tree you applied predates Plan 4.
+
+- [ ] **Step 2: Widen the controller ClusterRole**
+
+The controller now reconciles `accesspolicies` and writes their status. The chart's `helm/cfgw-gateway-controller/templates/clusterrole.yaml` already carries the rules; the raw manifest this runbook applies, `hack/dev/deployment.gateway.yaml`, predates Plan 4. Add these two entries under `rules:` of its ClusterRole:
+
+```yaml
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - accesspolicies
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - accesspolicies/status
+    verbs:
+      - update
+      - patch
+```
+
+then `kubectl apply -f hack/dev/deployment.gateway.yaml`. That re-applies the Deployment too, at the image pinned in the file — if you moved the image with `kubectl set image` in Task 1, point it back afterwards.
+
+Verify:
+
+```bash
+kubectl auth can-i list accesspolicies.cfgw.dev \
+  --as=system:serviceaccount:gateway:cfgw-gateway-controller -n demo
+```
+
+Expected: `yes`. If you skip this step, no `AccessPolicy` ever reconciles and the controller log repeats `cannot list resource "accesspolicies"` / `is forbidden` — the tunnel and routes keep working, which is what makes it easy to miss.
+
+- [ ] **Step 3: Record the unprotected baseline**
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/
+```
+
+Expected: `200` (or whatever the backend itself returns) — this is the app answering. If this is not a success, fix Tasks 3–4 first: protecting a route that serves nothing yields `Programmed=False` and protects nothing.
+
+- [ ] **Step 4: Apply a policy**
+
+```bash
+kubectl -n demo apply -f - <<'YAML'
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: echo
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      emailDomains: ["0xk3m.dev"]
+YAML
+```
+
+`targetRefs` is a list (at least one) and every ref must name a resource in the policy's own namespace; v1 targets `HTTPRoute` only. `emailDomains` admits every address at that domain — use `emails` for individual accounts — and pick a domain you can actually receive mail at, or you lock yourself (and everyone else) out of the hostname.
+
+- [ ] **Step 5: Expect `Programmed`**
+
+```bash
+kubectl -n demo get accesspolicy echo -o yaml | sed -n '/^status:/,$p'
+```
+
+Expected: both conditions `True`, both with reason `Programmed`.
+
+```yaml
+status:
+  conditions:
+    - lastTransitionTime: "..."
+      message: policy accepted
+      observedGeneration: 1
+      reason: Programmed
+      status: "True"
+      type: Accepted
+    - lastTransitionTime: "..."
+      message: access applications programmed
+      observedGeneration: 1
+      reason: Programmed
+      status: "True"
+      type: Programmed
+```
+
+The controller log names the app it created: `kubectl -n gateway logs deploy/cfgw-gateway-controller | grep 'created access application'` → `"hostname"="echo.0xk3m.dev" "application-id"=...`.
+
+Anything else is a real failure, and the reason says which:
+
+| `Programmed=False` reason | What is wrong |
+|---|---|
+| `TargetNotFound` | A `targetRef` names no `HTTPRoute` in this namespace. |
+| `NoServedHostnames` | The route exists but serves no hostname through a Gateway this controller owns — not `Accepted` on it, or its listener does not intersect its hostnames (Task 3). |
+| `InvalidRules` | No rule selects anyone — see Step 9. |
+| `Conflicted` | Another, older `AccessPolicy` owns the hostname — see Step 8. |
+
+No conditions at all, plus an `ensure access application ...` error in the log, is the token scope from Prerequisites.
+
+- [ ] **Step 6: Check from outside the cluster**
+
+```bash
+curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | grep -iE '^(HTTP|location)'
+```
+
+Expected:
+
+```
+HTTP/2 302
+location: https://<your-team>.cloudflareaccess.com/cdn-cgi/access/login/echo.0xk3m.dev?...
+```
+
+The `location` varies by account — it may point at the team domain or back at the hostname — but it always contains `/cdn-cgi/access/login`, and a plain `curl` to the hostname gets it; no header or cookie is needed. In a browser the same URL now shows the Access login page instead of the echo, and only an address the rule admits gets through.
+
+A **failure** looks like this instead:
+
+```
+HTTP/2 200
+```
+
+with the app's own headers, and `curl -s https://echo.0xk3m.dev/` printing `hello from echo`. That means the edge served the application without Access: the policy is not `Programmed` (Step 5), the hostname is not one the Access app covers (check the `Domain` the controller logged), or the app was never created. Read the policy status and the controller log before changing anything.
+
+Access is enforced at the Cloudflare edge, not in the data plane. A request sent straight to the proxy Service (Task 4 Step 1, with `Host: echo.0xk3m.dev`) still reaches the backend unauthenticated — so keep the proxy Service cluster-internal and never treat an in-cluster `curl` as proof that a hostname is protected.
+
+- [ ] **Step 7: Teardown removes the Access application**
+
+```bash
+kubectl -n demo delete accesspolicy echo
+```
+
+Expected: the command waits, then `accesspolicy.cfgw.dev "echo" deleted`. The wait is the `cfgw.dev/finalizer` finalizer: the object stays `Terminating` until the Cloudflare application is gone, and only then is the policy released. The log shows `deleted access application` with the hostname.
+
+Verify:
+
+```bash
+kubectl -n demo get accesspolicy echo               # Error from server (NotFound)
+curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/   # 200
+curl -s https://echo.0xk3m.dev/                     # hello from echo
+```
+
+The hostname is unprotected again, which is the point of the check: the app is gone, not merely detached.
+
+If the policy stays `Terminating`, `DeleteAccessApp` is failing and the finalizer is doing its job — the log reads `teardown access policy ... delete access application <hostname>`; fix the Cloudflare error (usually the token scope) and it completes on the next reconcile. Do not remove the finalizer by hand; that orphans the application.
+
+If the target `HTTPRoute` was deleted before the policy, the policy has no hostnames left to compute: its finalizer is released without deleting anything, the application survives, and the orphan sweep removes it within one sweep interval (10 minutes). The sweep only deletes applications tagged for this installation whose hostname no live policy claims, so another cluster's application on the same account is never touched.
+
+- [ ] **Step 8: Conflict — a second policy on the same hostname**
+
+Protection is per hostname, and a hostname has exactly one owner. Re-apply the Step 4 manifest (the teardown in Step 7 removed it), then add a second policy for the same route:
+
+```bash
+kubectl -n demo apply -f - <<'YAML'
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: echo-other
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      emails: ["someone@example.com"]
+YAML
+
+kubectl -n demo get accesspolicy echo-other -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+Expected:
+
+```
+Accepted=False Conflicted: hostnames already claimed by another AccessPolicy: echo.0xk3m.dev
+Programmed=False Conflicted: hostnames already claimed by another AccessPolicy: echo.0xk3m.dev
+```
+
+Nothing is provisioned for that hostname: the application keeps the owner's rules, and `curl` still returns `302` to the login page, which admits `0xk3m.dev` addresses and not `someone@example.com`. Ownership is the earliest live policy by creation time, then namespace, then name — computed from the cluster, so it is deterministic and holds while Cloudflare is unreachable.
+
+Deleting the owner transfers the protection instead of ending it:
+
+```bash
+curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | sed -n '1p'   # HTTP/2 302, the gap check
+kubectl -n demo delete accesspolicy echo
+kubectl -n demo get accesspolicy echo-other -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | sed -n '1p'   # still HTTP/2 302
+```
+
+Expected: `Accepted=True Programmed`, `Programmed=True Programmed`, and `302` before and after. There is no unprotected window because the leaver's teardown skips any hostname a live valid policy still claims, and the survivor updates the same application in place — the app is never deleted and recreated. `echo-other` is now the owner.
+
+- [ ] **Step 9: Deny-all rules are rejected, and an edit down to them tears the app down**
+
+An Access application with zero policies admits no one, so a policy whose rules select nobody is refused rather than created:
+
+```bash
+kubectl -n demo apply -f - <<'YAML'
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: deny-all
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+YAML
+
+kubectl -n demo get accesspolicy deny-all -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+Expected:
+
+```
+Accepted=False InvalidRules: no rule selects anyone; an Access application with no policy admits no one
+Programmed=False InvalidRules: no rule selects anyone
+```
+
+and nothing is created — `echo-other` still owns the hostname, so `curl` still returns `302`. (A rule with `everyone: false` selects no one too. An empty `rules:` list never reaches the controller: the CRD requires at least one rule and the API server rejects the apply.)
+
+Editing a live policy down to that state is different and worth seeing, because it turns protection **off**:
+
+```bash
+kubectl -n demo apply -f - <<'YAML'
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: echo-other
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+YAML
+
+kubectl -n demo get accesspolicy echo-other -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/
+```
+
+Expected: `Accepted=False InvalidRules`, `Programmed=False InvalidRules`, and `200` — the policy's application is torn down, so the hostname stops being protected. It does not keep the previous permissive rules behind a status that says nothing is provisioned. Restoring a selector reprovisions the same application.
+
+- [ ] **Step 10: Leave the cluster as you found it**
+
+```bash
+kubectl -n demo delete accesspolicy echo-other deny-all
+curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/   # 200
+```
+
+Both objects may already have nothing to delete. `echo-other`'s application went in Step 9, and `deny-all` never had one; the finalizers release as soon as that is confirmed. `hack/dev/smoke-access.sh <hostname> <namespace>` runs the read-only half of Steps 5–6 (conditions plus the `302` assertion) without creating or deleting anything.
+
+---
+
 ## Notes
 
 - **No Helm here by design** — raw manifests keep the bring-up transparent while the chart still carries upstream Ingress leftovers. A chart cleanup is a separate, later task; nothing below depends on it.
-- **If you later add Plan 4 (Access):** re-run Task 5 with a protected route — an unauthenticated request should be bounced at the edge and, direct-to-proxy, rejected by the proxy's JWT re-validation.
+- **Cloudflare Access (Plan 4)** is opt-in and enforced at the edge, not in the data plane: see [Cloudflare Access (opt-in)](#cloudflare-access-opt-in). Delete the `AccessPolicy` to put a hostname back the way it was.
 - Keep every manifest you apply under `hack/dev/` (gitignore the one holding the real token) so the whole bring-up is reproducible.
