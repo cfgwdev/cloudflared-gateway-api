@@ -105,16 +105,44 @@ type AccessPolicyList struct {
 	Items           []AccessPolicy `json:"items"`
 }
 
-// HasRule reports whether spec carries at least one rule that selects someone.
-// An Access application with no policy admits no one, so a spec whose rules all
-// have a Decision but no selector would be a silent deny-all: the reconciler
-// rejects it instead of creating an unreachable application.
+// HasRule reports whether spec carries at least one rule that admits somebody.
+// A rule counts only when it selects at least one identity and its decision is
+// Allow or Bypass; an unset decision is the CRD default of Allow. Deny-only specs
+// are rejected: an Access application whose policies admit no one is a lockout,
+// not a policy, and reporting it Programmed=True would tell an operator a hostname
+// is protected while nobody can get through it. v1 has no deny-list modelling, so
+// such a spec is invalid rather than silently provisioned. Empty selector values
+// select nobody: the CRD forbids them with MinLength, and a spec that reached the
+// controller without admission must not be accepted either.
 func HasRule(spec AccessPolicySpec) bool {
 	for _, rule := range spec.Rules {
-		if len(rule.Emails) > 0 ||
-			len(rule.EmailDomains) > 0 ||
-			(rule.Everyone != nil && *rule.Everyone) ||
-			len(rule.ServiceTokens) > 0 {
+		if ruleAdmits(rule) {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleAdmits reports whether rule lets at least one identity in.
+func ruleAdmits(rule AccessRule) bool {
+	switch rule.Decision {
+	case AccessDecisionAllow, AccessDecisionBypass, "":
+	default:
+		return false
+	}
+	return ruleSelectsSomeone(rule)
+}
+
+func ruleSelectsSomeone(rule AccessRule) bool {
+	return hasSelectorValue(rule.Emails) ||
+		hasSelectorValue(rule.EmailDomains) ||
+		(rule.Everyone != nil && *rule.Everyone) ||
+		hasSelectorValue(rule.ServiceTokens)
+}
+
+func hasSelectorValue(values []string) bool {
+	for _, value := range values {
+		if value != "" {
 			return true
 		}
 	}

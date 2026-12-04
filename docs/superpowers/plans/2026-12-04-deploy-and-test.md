@@ -201,13 +201,13 @@ Apply each as an HTTPRoute (or rule) and `curl` the expected result. Keep them i
 
 ## Cloudflare Access (opt-in)
 
-An `AccessPolicy` names `HTTPRoute`s in its own namespace; for every hostname those routes serve through a Gateway this controller owns, it creates one self-hosted Cloudflare Access application. Turning it on is per hostname — no policy, no Access, and nothing above this section changes. Run these steps after Task 4, against a route that already answers through the edge, and keep the order: the teardown, conflict and deny-all steps deliberately leave the hostname unprotected or re-protected, so a skipped step makes the next one's expected result wrong.
+An `AccessPolicy` names `HTTPRoute`s in its own namespace; for every hostname those routes serve through a Gateway this controller owns, it creates one self-hosted Cloudflare Access application. Turning it on is per hostname — no policy, no Access, and nothing above this section changes. Run these steps after Task 4, against a route that already answers through the edge, and keep the order: the teardown, conflict and lockout steps deliberately change who protects the hostname or leave it unprotected, so a skipped step makes the next one's expected result wrong.
 
 The commands below use the dev install's names (`demo` namespace, HTTPRoute `echo`, hostname `echo.0xk3m.dev`, controller namespace `gateway`). Substitute yours; if you save the manifests as files instead of piping them, keep them under `hack/dev/`. `0xk3m.dev` is the author's dev zone — use a zone you control, since the commands create and delete records in it.
 
 > **Keep the hostname one label below the apex.** Universal SSL covers `example.com` and `*.example.com` only. A deeper name such as `echo.demo.0xk3m.dev` is outside that certificate and fails at the TLS handshake — `curl: (35) ... sslv3 alert handshake failure` — long before Access is involved. Either stay one label deep or upload a certificate that covers the deeper name. The first live run hit exactly this: `access.demo.0xk3m.dev` never connected, and `access-lab.0xk3m.dev` did.
 
-> **These steps create and delete a real Access application on the account.** Steps 4, 8 and 9 each provision one, Step 7 deletes one, and Step 9 ends with the hostname unprotected. On a shared account, pick a hostname nobody else depends on, and read the expected result before running each command — a skipped teardown leaves the hostname requiring login, and a half-run Step 9 leaves it open.
+> **These steps create and delete a real Access application on the account.** Steps 4, 8 and 9 each provision one, Step 7 deletes one, and Step 10 deletes the last. On a shared account, pick a hostname nobody else depends on, and read the expected result before running each command — a skipped teardown leaves the hostname requiring login, and a half-run Step 10 leaves it protected.
 
 - [ ] **Step 1: Install the AccessPolicy CRD**
 
@@ -297,7 +297,7 @@ Anything else is a real failure, and the reason says which:
 |---|---|
 | `TargetNotFound` | A `targetRef` names no `HTTPRoute` in this namespace. Normal when the policy is applied before its route — the policy keeps its finalizer from the first reconcile, so it is not stuck and needs no re-apply; it provisions as soon as the route appears. |
 | `NoServedHostnames` | The route exists but serves no hostname through a Gateway this controller owns — not `Accepted` on it, or its listener does not intersect its hostnames (Task 3). |
-| `InvalidRules` | No rule selects anyone — see Step 9. |
+| `InvalidRules` | No rule admits anyone — no selector at all, or only `Deny` rules. See Step 9. |
 | `Conflicted` | Another, older `AccessPolicy` owns the hostname — see Step 8. |
 
 No conditions at all, plus an `ensure access application ...` error in the log, is a missing token scope — Prerequisites says which string means which of the two. Nothing was created, so fixing the token and letting the policy reconcile again is enough.
@@ -393,9 +393,9 @@ curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | sed -n '1p'   # still HTTP/
 
 Expected: `Accepted=True Programmed`, `Programmed=True Programmed`, and `302` before and after. There is no unprotected window because the leaver's teardown skips any hostname a live valid policy still claims, and the survivor updates the same application in place — the app is never deleted and recreated. `echo-other` is now the owner.
 
-- [ ] **Step 9: Deny-all rules are rejected, and an edit down to them tears the app down**
+- [ ] **Step 9: A lockout is rejected, and an edit down to one keeps the app**
 
-An Access application with zero policies admits no one, so a policy whose rules select nobody is refused rather than created:
+An Access application with zero admitting policies admits no one, so a spec whose rules admit nobody — no selector at all, or only `Deny` rules — is refused rather than created:
 
 ```bash
 kubectl -n demo apply -f - <<'YAML'
@@ -419,13 +419,13 @@ kubectl -n demo get accesspolicy deny-all -o jsonpath='{range .status.conditions
 Expected:
 
 ```
-Accepted=False InvalidRules: no rule selects anyone; an Access application with no policy admits no one
-Programmed=False InvalidRules: no rule selects anyone
+Accepted=False InvalidRules: no rule admits anyone; add an Allow or Bypass rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them
+Programmed=False InvalidRules: no rule admits anyone
 ```
 
-and nothing is created — `echo-other` still owns the hostname, so `curl` still returns `302`. (A rule with `everyone: false` selects no one too. An empty `rules:` list never reaches the controller: the CRD requires at least one rule and the API server rejects the apply.)
+and nothing is created — `echo-other` still owns the hostname, so `curl` still returns `302`. A rule with `everyone: false` admits no one either, and a deny-only spec (`- decision: Deny` with `everyone: true`) is rejected the same way: v1 has no deny-list modelling, and an application nobody can pass is a lockout, not a policy. An empty `rules:` list never reaches the controller: the CRD requires at least one rule and the API server rejects the apply.
 
-Editing a live policy down to that state is different and worth seeing, because it turns protection **off**:
+Editing a live policy down to that state is different and worth seeing, because it looks like a way to turn protection off — and is not:
 
 ```bash
 kubectl -n demo apply -f - <<'YAML'
@@ -447,7 +447,7 @@ kubectl -n demo get accesspolicy echo-other -o jsonpath='{range .status.conditio
 curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/
 ```
 
-Expected: `Accepted=False InvalidRules`, `Programmed=False InvalidRules`, and `200` — the policy's application is torn down, so the hostname stops being protected. It does not keep the previous permissive rules behind a status that says nothing is provisioned. Restoring a selector reprovisions the same application.
+Expected: `Accepted=False InvalidRules`, `Programmed=False InvalidRules`, and `302` — the application keeps the rules it had, so the hostname never becomes public. An invalid edit fails closed: it reports that nothing is programmed and leaves the previous protection in place, and the message says the application is removed only when the policy is deleted. Restoring an admitting rule reports `Programmed=True` again without touching the application.
 
 - [ ] **Step 10: Leave the cluster as you found it**
 
@@ -456,7 +456,7 @@ kubectl -n demo delete accesspolicy echo-other deny-all
 curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/   # 200
 ```
 
-Both objects may already have nothing to delete. `echo-other`'s application went in Step 9, and `deny-all` never had one; the finalizers release as soon as that is confirmed. `hack/dev/smoke-access.sh <hostname> <namespace>` runs the read-only half of Steps 5–6 (conditions plus the `302` assertion) without creating or deleting anything.
+Both objects may already have nothing to delete. `echo-other`'s application is still in place from Step 9 and is removed now, by the policy deletion; `deny-all` never had one. The finalizers release as soon as the deletion is confirmed. `hack/dev/smoke-access.sh <hostname> <namespace>` runs the read-only half of Steps 5–6 (conditions plus the `302` assertion) without creating or deleting anything.
 
 ### What the first live run showed
 

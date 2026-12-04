@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 )
 
 func TestAccessPolicyRegisteredInScheme(t *testing.T) {
@@ -46,4 +47,77 @@ func TestHasRuleAcceptsEverySelector(t *testing.T) {
 		{Decision: AccessDecisionDeny},
 		{Decision: AccessDecisionBypass, Emails: []string{"a@example.com"}},
 	}}), "one real rule is enough, even after a selector-less one")
+}
+
+// A rule that names someone only to deny them admits nobody, so a deny-only spec
+// would provision an application nobody can pass while both conditions read
+// Programmed. It is a lockout, not a policy, and HasRule rejects it.
+func TestHasRuleRejectsDenyOnlySpecs(t *testing.T) {
+	for name, rule := range map[string]AccessRule{
+		"everyone":       {Decision: AccessDecisionDeny, Everyone: ptr.To(true)},
+		"emails":         {Decision: AccessDecisionDeny, Emails: []string{"a@example.com"}},
+		"email-domains":  {Decision: AccessDecisionDeny, EmailDomains: []string{"example.com"}},
+		"service-tokens": {Decision: AccessDecisionDeny, ServiceTokens: []string{"token-id"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.False(t, HasRule(AccessPolicySpec{Rules: []AccessRule{rule}}))
+		})
+	}
+}
+
+// One admitting rule is enough however many denying rules sit beside it.
+func TestHasRuleAcceptsADenyRuleAlongsideAnAdmittingOne(t *testing.T) {
+	require.True(t, HasRule(AccessPolicySpec{Rules: []AccessRule{
+		{Decision: AccessDecisionDeny, Everyone: ptr.To(true)},
+		{Decision: AccessDecisionAllow, Emails: []string{"a@example.com"}},
+	}}))
+}
+
+// Every selector shape against every decision, so a future decision added to the
+// enum cannot silently start counting as an admission.
+func TestHasRuleSelectsOnlyOnAdmittingDecisions(t *testing.T) {
+	tokens := []string{"token-id"}
+	everyone := true
+	shapes := map[string]AccessRule{
+		"emails":         {Emails: []string{"a@example.com"}},
+		"email-domains":  {EmailDomains: []string{"example.com"}},
+		"everyone":       {Everyone: &everyone},
+		"service-tokens": {ServiceTokens: tokens},
+	}
+	// An unset decision is the CRD default of Allow, so it admits.
+	admitting := map[AccessRuleDecision]bool{
+		AccessDecisionAllow:  true,
+		AccessDecisionBypass: true,
+		"":                   true,
+		AccessDecisionDeny:   false,
+	}
+
+	for shapeName, shape := range shapes {
+		for decision, want := range admitting {
+			rule := shape
+			rule.Decision = decision
+			require.Equal(t, want, HasRule(AccessPolicySpec{Rules: []AccessRule{rule}}),
+				"shape %q with decision %q", shapeName, decision)
+		}
+	}
+}
+
+// An empty selector value selects nobody. The CRD forbids one with MinLength, and
+// a spec that reached the controller without admission must not be accepted: the
+// include term it would produce is one Cloudflare rejects, after the previous
+// policies were already deleted.
+func TestHasRuleIgnoresEmptySelectorValues(t *testing.T) {
+	for name, rule := range map[string]AccessRule{
+		"email":         {Decision: AccessDecisionAllow, Emails: []string{""}},
+		"email-domain":  {Decision: AccessDecisionAllow, EmailDomains: []string{""}},
+		"service-token": {Decision: AccessDecisionAllow, ServiceTokens: []string{""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.False(t, HasRule(AccessPolicySpec{Rules: []AccessRule{rule}}))
+		})
+	}
+
+	require.True(t, HasRule(AccessPolicySpec{Rules: []AccessRule{
+		{Decision: AccessDecisionAllow, Emails: []string{"", "a@example.com"}},
+	}}), "one real value among empty ones still admits")
 }

@@ -615,10 +615,11 @@ func TestReconcileClaimantSurvivesOneMissingTarget(t *testing.T) {
 	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonConflicted)
 }
 
-// Editing a valid policy down to selector-less rules deletes the app it had
-// provisioned, keeps the finalizer, and reports InvalidRules. Leaving the old
-// permissive app live would silently keep admitting the previous audience.
-func TestReconcileRuleEditToSelectorlessTearsDown(t *testing.T) {
+// Editing a valid policy down to selector-less rules must not turn a protected
+// hostname public: the application it already provisioned keeps protecting the
+// hostname, the policy reports InvalidRules, and only deleting the policy removes
+// the application. Tearing it down on an edit is the fail-open this pins against.
+func TestReconcileRuleEditToSelectorlessKeepsProtection(t *testing.T) {
 	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
 	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
 	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule())
@@ -637,12 +638,91 @@ func TestReconcileRuleEditToSelectorlessTearsDown(t *testing.T) {
 
 	reconcilePolicy(t, r, policy)
 
-	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls,
-		"the previously provisioned app must be torn down")
+	require.Empty(t, provisioner.DeleteCalls,
+		"an invalid edit must not turn a protected hostname public")
 	updated := getPolicy(t, r, policy)
-	require.True(t, controllerutil.ContainsFinalizer(updated, Finalizer), "InvalidRules must not release the finalizer")
-	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonInvalidRules)
+	require.True(t, controllerutil.ContainsFinalizer(updated, Finalizer),
+		"InvalidRules must not add or drop the finalizer")
+	accepted := requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonInvalidRules)
+	require.Contains(t, accepted.Message, "left in place")
+	require.Contains(t, accepted.Message, "deleting the policy")
 	requireCondition(t, updated.Status.Conditions, "Programmed", metav1.ConditionFalse, AccessReasonInvalidRules)
+}
+
+// Deleting the invalid policy is what removes the application it kept: teardown
+// stays on the deletion path only.
+func TestReconcileDeletingInvalidPolicyRemovesTheKeptApp(t *testing.T) {
+	deletedAt := metav1.Now()
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"},
+		[]cfgwv1.AccessRule{{Decision: cfgwv1.AccessDecisionAllow}},
+		func(p *cfgwv1.AccessPolicy) {
+			p.DeletionTimestamp = &deletedAt
+			p.Finalizers = []string{Finalizer}
+		})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, policy)
+
+	reconcilePolicy(t, r, policy)
+
+	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls)
+}
+
+// A deny-only spec admits nobody, so it must not provision an application that
+// reports Programmed: the status names the reason and the decision the operator
+// has to use instead.
+func TestReconcileRejectsDenyOnlyRules(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"}, []cfgwv1.AccessRule{
+		{Decision: cfgwv1.AccessDecisionDeny, Everyone: ptr.To(true)},
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, policy)
+
+	reconcilePolicy(t, r, policy)
+
+	require.Empty(t, provisioner.EnsureCalls)
+	updated := getPolicy(t, r, policy)
+	require.False(t, controllerutil.ContainsFinalizer(updated, Finalizer), "an invalid policy must not be claimed")
+	accepted := requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonInvalidRules)
+	require.Contains(t, accepted.Message, "Allow")
+	require.Contains(t, accepted.Message, "Bypass")
+	requireCondition(t, updated.Status.Conditions, "Programmed", metav1.ConditionFalse, AccessReasonInvalidRules)
+}
+
+// An invalid policy keeps the application it provisioned but stops owning the
+// hostname, so a valid policy targeting the same route takes the application over
+// in place: protection moves to the new rules instead of being dropped, and the
+// stale rules do not outlive the claim.
+func TestReconcileInvalidPolicyKeepsAppButGivesUpTheClaim(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+
+	older := accessPolicy("apps", "older", []string{"web"},
+		[]cfgwv1.AccessRule{{Decision: cfgwv1.AccessDecisionAllow}}, func(p *cfgwv1.AccessPolicy) {
+			p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+		})
+	newer := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(older), claimedPolicy(newer))
+
+	reconcilePolicy(t, r, older)
+	require.Empty(t, provisioner.DeleteCalls, "the invalid policy keeps the app it provisioned")
+	invalid := getPolicy(t, r, older)
+	requireCondition(t, invalid.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonInvalidRules)
+
+	reconcilePolicy(t, r, newer)
+	require.Equal(t, []string{"app.example.com"}, provisioner.ensuredHostnames(),
+		"the valid policy takes the same app over and rewrites its rules")
+	successor := getPolicy(t, r, newer)
+	requireCondition(t, successor.Status.Conditions, "Programmed", metav1.ConditionTrue, AccessReasonProgrammed)
 }
 
 // A target-read error during teardown must keep the finalizer and fail the

@@ -22,6 +22,14 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
+// Condition types of an AccessPolicy. Accepted mirrors the Gateway API Route
+// condition of the same name; Programmed is this API's own, and is one constant so
+// the six writers can never disagree on its spelling.
+const (
+	accessConditionAccepted   = string(gatewayv1.RouteConditionAccepted)
+	accessConditionProgrammed = "Programmed"
+)
+
 // Reason strings for the Accepted and Programmed conditions of an AccessPolicy.
 // They follow the Gateway API convention of a CamelCase summary a user can match
 // on, and they are the only vocabulary this reconciler reports.
@@ -85,20 +93,15 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if !cfgwv1.HasRule(policy.Spec) {
-		// A valid policy that is edited down to selector-less rules must not
-		// leave the previous permissive application live: tear down what this
-		// policy owned, but keep the finalizer so a later valid edit reprovisions
-		// without a gap. This is teardown, not provisioning.
-		if controllerutil.ContainsFinalizer(policy, Finalizer) {
-			if err := r.teardown(ctx, policy); err != nil {
-				return ctrl.Result{}, errors.Wrap(err, "teardown invalid access policy")
-			}
-		}
+		// An invalid edit must not turn a protected hostname public: the
+		// application this policy already provisioned keeps protecting it, and only
+		// deleting the policy removes it. Teardown therefore stays on the deletion
+		// path, and the finalizer is neither added nor dropped here.
 		return ctrl.Result{}, r.setStatus(ctx, policy,
-			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonInvalidRules,
-				"no rule selects anyone; an Access application with no policy admits no one"),
-			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonInvalidRules,
-				"no rule selects anyone"),
+			accessCondition(policy, accessConditionAccepted, metav1.ConditionFalse, AccessReasonInvalidRules,
+				"no rule admits anyone; add an Allow or Bypass rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them"),
+			accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonInvalidRules,
+				"no rule admits anyone"),
 		)
 	}
 
@@ -117,15 +120,15 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if !found {
 		return ctrl.Result{}, r.setStatus(ctx, policy,
-			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
-			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonTargetNotFound,
+			accessCondition(policy, accessConditionAccepted, metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+			accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonTargetNotFound,
 				"a targetRef names no HTTPRoute in this namespace"),
 		)
 	}
 	if len(hostnames) == 0 {
 		return ctrl.Result{}, r.setStatus(ctx, policy,
-			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
-			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonNoServedHostnames,
+			accessCondition(policy, accessConditionAccepted, metav1.ConditionTrue, AccessReasonProgrammed, "policy accepted"),
+			accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonNoServedHostnames,
 				"the target routes serve no hostname through a Gateway listener this controller serves"),
 		)
 	}
@@ -148,8 +151,8 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if len(conflicted) > 0 {
 		message := fmt.Sprintf("hostnames already claimed by another AccessPolicy: %s", strings.Join(sortedUnique(conflicted), ", "))
 		if err := r.setStatus(ctx, policy,
-			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonConflicted, message),
-			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonConflicted, message),
+			accessCondition(policy, accessConditionAccepted, metav1.ConditionFalse, AccessReasonConflicted, message),
+			accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonConflicted, message),
 		); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -158,8 +161,8 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	logger.V(1).Info("access policy programmed", "namespace", policy.Namespace, "name", policy.Name, "hostnames", owned)
 	return ctrl.Result{}, r.setStatus(ctx, policy,
-		accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, AccessReasonProgrammed, acceptedMessage(ctx, r.Client, policy)),
-		accessCondition(policy, "Programmed", metav1.ConditionTrue, AccessReasonProgrammed, "access applications programmed"),
+		accessCondition(policy, accessConditionAccepted, metav1.ConditionTrue, AccessReasonProgrammed, acceptedMessage(ctx, r.Client, policy)),
+		accessCondition(policy, accessConditionProgrammed, metav1.ConditionTrue, AccessReasonProgrammed, "access applications programmed"),
 	)
 }
 
@@ -402,6 +405,12 @@ func claimantIndex(ctx context.Context, c client.Client) (map[string]claimant, e
 
 	index := make(map[string]claimant)
 	for _, candidate := range live {
+		// A policy failing HasRule provisions nothing, so it owns nothing. It keeps
+		// the application it provisioned before the invalid edit, but a valid
+		// policy targeting the same hostname claims it and updates that application
+		// in place — protection then persists under the new owner and its rules.
+		// Counting the invalid policy as a claimant would block that take-over and
+		// leave the stale rules in place forever.
 		if !cfgwv1.HasRule(candidate.Spec) {
 			continue
 		}

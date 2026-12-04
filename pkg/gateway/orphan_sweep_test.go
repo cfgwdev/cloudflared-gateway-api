@@ -121,11 +121,12 @@ func sweepEmptyRules() []cfgwv1.AccessRule {
 	return []cfgwv1.AccessRule{{Decision: cfgwv1.AccessDecisionAllow}}
 }
 
-// A live, valid AccessPolicy protects every hostname its target route declares,
-// and only those: a terminating policy is tearing its own protection down and an
-// invalid one was already torn down, so neither may keep an app alive. The set is
-// taken from the route spec, not the route status, so a missing status write can
-// never delete a live protection.
+// A live AccessPolicy protects every hostname its target route declares or serves,
+// and only those. A terminating policy is tearing its own protection down, so it
+// may not keep an app alive. A policy failing HasRule is kept: an invalid edit
+// leaves the last-known-good app in place, so sweeping it would delete the
+// protection the reconciler deliberately kept. The set is taken without the route
+// status, so a missing status write can never delete a live protection.
 func TestSweepPassesLiveAccessHostnames(t *testing.T) {
 	valid := sweepAccessPolicy("apps", "protect", []string{"web"}, sweepAccessRules())
 	terminating := sweepAccessPolicy("apps", "leaving", []string{"terminated"}, sweepAccessRules(),
@@ -148,8 +149,8 @@ func TestSweepPassesLiveAccessHostnames(t *testing.T) {
 
 	require.NoError(t, sweeper.Sweep(context.Background()))
 	require.Len(t, provisioner.Calls, 1, "the sweep calls the Access sweep exactly once")
-	assert.Equal(t, []string{"a.example.com", "b.example.com"}, provisioner.Calls[0],
-		"only a live, valid policy's hostnames may hold an app")
+	assert.Equal(t, []string{"a.example.com", "b.example.com", "invalid.example.com"}, provisioner.Calls[0],
+		"a terminating policy holds nothing; an invalid one holds the app it kept")
 }
 
 // The live set is a sorted set, not a list built in list order: two sweeps over

@@ -106,8 +106,13 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 // serve through a listener this controller serves, with no route-status gate, so
 // a status write that has not landed yet cannot make a live protection look
 // orphaned and open an unauthenticated window. A hostname nothing serves only
-// keeps a harmless application alive. Terminating policies are excluded because
-// the reconciler is already tearing their applications down.
+// keeps a harmless application alive.
+//
+// Only terminating policies are excluded. A policy failing HasRule is kept: an
+// invalid edit leaves the last-known-good application in place, so sweeping its
+// hostnames would delete the protection the reconciler deliberately kept. It
+// still provisions nothing and still loses its claim, so a valid policy on the
+// same hostname takes the application over.
 func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[string], error) {
 	policies := &cfgwv1.AccessPolicyList{}
 	if err := s.List(ctx, policies); err != nil {
@@ -117,7 +122,7 @@ func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[strin
 	hostnames := sets.New[string]()
 	for i := range policies.Items {
 		policy := &policies.Items[i]
-		if !policy.DeletionTimestamp.IsZero() || !cfgwv1.HasRule(policy.Spec) {
+		if !policy.DeletionTimestamp.IsZero() {
 			continue
 		}
 		candidates, err := accessPolicyHostnames(ctx, s.Client, policy)
