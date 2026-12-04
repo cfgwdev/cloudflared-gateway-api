@@ -13,15 +13,20 @@
 ## Prerequisites (gather before Task 1)
 
 - A **Cloudflare account** and a **zone you own** = `baseDomain` (e.g. `lab.example.com`). The zone's **"Always Use HTTPS"** and **automatic HTTPS rewrites** must be **OFF** (otherwise redirect tests see edge redirects they didn't ask for).
-- A Cloudflare **API token** with: `Zone:Zone:Read`, `Zone:DNS:Edit`, `Account:Cloudflare Tunnel:Edit`. And the **account ID**. The Cloudflare Access section at the end needs one more scope on the same token: `Account → Access: Apps and Policies → Edit`.
+- A Cloudflare **API token** with: `Zone:Zone:Read`, `Zone:DNS:Edit`, `Account:Cloudflare Tunnel:Edit`. And the **account ID**. The Cloudflare Access section at the end needs two more scopes on the same token: `Account → Access: Apps and Policies → Edit` (create, update and delete self-hosted applications and their policies) and `Account → Access: Tags → Edit` (list and create the ownership tags an application references — Access tags are their own permission group in the token editor, listed separately from Apps and Policies).
 - A cluster: `kind` for local/cluster-local tests; the same manifests work on a real cluster for edge tests. Know your cluster's `--cluster-domain` (default `cluster.local`).
 - Images built from this branch: controller (`make image`) and proxy (`make proxy-image`).
 
 > **Secrets hygiene:** put the API token only in a Kubernetes `Secret` (Task 2), never in a committed manifest or a flag in `deployment.yaml`. `hack/dev/cloudflare-api.example.yaml` is the template; copy it to an un-tracked file.
 >
-> Concretely: the dev install keeps it in the Secret `gateway/cloudflare-api`, keys `api-token` and `cloudflare-account-id` (the example file ships under a `cfgw-gateway-controller-dev` namespace and also carries an unused `cloudflare-tunnel-name` key — set the namespace to the controller's when you copy it), and the Deployment reads it through `secretKeyRef`. The token must never appear in a manifest, as a flag default, or pasted into a shell command. Add the Access scope in the Cloudflare dashboard, not in the repo.
+> Concretely: the dev install keeps it in the Secret `gateway/cloudflare-api`, keys `api-token` and `cloudflare-account-id` (the example file ships under a `cfgw-gateway-controller-dev` namespace and also carries an unused `cloudflare-tunnel-name` key — set the namespace to the controller's when you copy it), and the Deployment reads it through `secretKeyRef`. The token must never appear in a manifest, as a flag default, or pasted into a shell command. Add the Access scopes in the Cloudflare dashboard, not in the repo.
 >
-> The Access scope is additive: a token without `Account → Access: Apps and Policies → Edit` keeps the tunnel, DNS and data plane working, because none of them call the Access API. It fails at the first `EnsureAccessApp` — the controller's first Access call, which lists the account's applications before it creates one — with a Cloudflare permission/`403` error, so the policy never reaches `Programmed=True` and nothing else is affected.
+> The Access scopes are additive: a token without them keeps the tunnel, DNS and data plane working, because none of them call the Access API, and a policy that hits a missing scope never reaches `Programmed=True`. Both failures surface at the first `EnsureAccessApp`, before any application is created, and the error string says which scope is absent — that is the whole reason the tag check exists:
+>
+> - **Tags scope missing** — no application is attempted. The reconcile error reads `ensure access application <hostname>: list access tags: ... forbidden` (HTTP `403`). The tags are listed first, so this is the failure you see when both scopes are absent.
+> - **Apps scope missing, Tags present** — the tag list succeeds and the ownership tags get created, then the error reads `ensure access application <hostname>: list access applications: ... forbidden`.
+>
+> Either way, look at the token before touching the manifests: an `AccessPolicy` with no conditions and one of those strings in the log is not a controller bug.
 
 ## Review Focus (what to watch for while validating)
 
@@ -69,18 +74,20 @@ Verify: `kubectl get crd cfgw.dev` entries exist and are `Established`.
 - [ ] **Step 1: Namespace + Cloudflare Secret**
 
 ```bash
-kubectl apply -f hack/dev/ns.yaml             # the controller namespace
-cp hack/dev/cloudflare-api.example.yaml /tmp/cf.yaml   # edit: token + account id, DO NOT commit
+kubectl get ns gateway >/dev/null 2>&1 || kubectl create namespace gateway   # the live dev namespace
+cp hack/dev/cloudflare-api.example.yaml /tmp/cf.yaml   # edit: token + account id + metadata.namespace: gateway, DO NOT commit
 kubectl apply -f /tmp/cf.yaml
 ```
 
+`hack/dev/ns.yaml` and the example Secret both name `cfgw-gateway-controller-dev`, while `hack/dev/deployment.gateway.yaml` and every later step here use `gateway`. Pick one namespace and put all three in it: the Deployment reads the token by name from its own namespace, so a Secret left behind in another namespace is simply not found, and the Access steps' `kubectl auth can-i` names `system:serviceaccount:gateway:...`.
+
 - [ ] **Step 2: Controller ServiceAccount + RBAC**
 
-Apply the controller SA + ClusterRole/Binding (from `config/rbac` if generated; else hand-write a ClusterRole granting: gateway-api `gatewayclasses,gateways,httproutes,referencegrants` + `*/status` + `gateways/finalizers`; `cfgw.dev` `gatewayclassconfigs,routetables`; core `services,secrets,serviceaccounts,namespaces`; `apps/deployments`; `rbac.authorization.k8s.io/rolebindings`).
+Apply the controller SA + ClusterRole/Binding (from `config/rbac` if generated; else hand-write a ClusterRole granting: gateway-api `gatewayclasses,gateways,httproutes,referencegrants` + `*/status` + `gateways/finalizers`; `cfgw.dev` `gatewayclassconfigs,routetables,accesspolicies` + `accesspolicies/status`; core `services,secrets,serviceaccounts,namespaces`; `apps/deployments`; `rbac.authorization.k8s.io/rolebindings`). Leave the `accesspolicies` verbs out and the Access section's Step 2 fails with a message that looks unrelated to RBAC.
 
 - [ ] **Step 3: Controller Deployment**
 
-Update `hack/dev/deployment.yaml` (it's inherited from upstream — remove any `--ingress-class`/`--controller-class`/`--cloudflare-tunnel-name` flags, set the image, and wire the flags below), then apply.
+Apply `hack/dev/deployment.gateway.yaml`: it is the live dev manifest, in namespace `gateway`, with the removed Ingress flags already gone and `--cluster-domain`, `--proxy-image`, both probes and the `ghcr-pull` image pull secret in place. `hack/dev/deployment.yaml` holds the same objects in `cfgw-gateway-controller-dev` without `--cluster-domain`/`--proxy-image`; the two are not interchangeable, and every later step here assumes `gateway`. Point the image args at the tags you built, then apply.
 
 ```yaml
 # container args (values are examples)
@@ -196,7 +203,9 @@ Apply each as an HTTPRoute (or rule) and `curl` the expected result. Keep them i
 
 An `AccessPolicy` names `HTTPRoute`s in its own namespace; for every hostname those routes serve through a Gateway this controller owns, it creates one self-hosted Cloudflare Access application. Turning it on is per hostname — no policy, no Access, and nothing above this section changes. Run these steps after Task 4, against a route that already answers through the edge, and keep the order: the teardown, conflict and deny-all steps deliberately leave the hostname unprotected or re-protected, so a skipped step makes the next one's expected result wrong.
 
-The commands below use the dev install's names (`demo` namespace, HTTPRoute `echo`, hostname `echo.0xk3m.dev`, controller namespace `gateway`). Substitute yours; if you save the manifests as files instead of piping them, keep them under `hack/dev/`.
+The commands below use the dev install's names (`demo` namespace, HTTPRoute `echo`, hostname `echo.0xk3m.dev`, controller namespace `gateway`). Substitute yours; if you save the manifests as files instead of piping them, keep them under `hack/dev/`. `0xk3m.dev` is the author's dev zone — use a zone you control, since the commands create and delete records in it.
+
+> **Keep the hostname one label below the apex.** Universal SSL covers `example.com` and `*.example.com` only. A deeper name such as `echo.demo.0xk3m.dev` is outside that certificate and fails at the TLS handshake — `curl: (35) ... sslv3 alert handshake failure` — long before Access is involved. Either stay one label deep or upload a certificate that covers the deeper name. The first live run hit exactly this: `access.demo.0xk3m.dev` never connected, and `access-lab.0xk3m.dev` did.
 
 > **These steps create and delete a real Access application on the account.** Steps 4, 8 and 9 each provision one, Step 7 deletes one, and Step 9 ends with the hostname unprotected. On a shared account, pick a hostname nobody else depends on, and read the expected result before running each command — a skipped teardown leaves the hostname requiring login, and a half-run Step 9 leaves it open.
 
@@ -209,40 +218,21 @@ kubectl wait --for=condition=Established crd/accesspolicies.cfgw.dev --timeout=6
 
 Expected: `customresourcedefinition.apiextensions.k8s.io/accesspolicies.cfgw.dev created`, then `condition met`. The chart ships the same file at `helm/cfgw-gateway-controller/crds/cfgw.dev_accesspolicies.yaml` if you install from the chart instead. `Error from server (NotFound)` on the `wait` means the tree you applied predates Plan 4.
 
-- [ ] **Step 2: Widen the controller ClusterRole**
+- [ ] **Step 2: Confirm the controller may write AccessPolicy status**
 
-The controller now reconciles `accesspolicies` and writes their status. The chart's `helm/cfgw-gateway-controller/templates/clusterrole.yaml` already carries the rules; the raw manifest this runbook applies, `hack/dev/deployment.gateway.yaml`, predates Plan 4. Add these two entries under `rules:` of its ClusterRole:
+The controller reconciles `accesspolicies` and writes their status. Both rules — `accesspolicies` (`get`, `list`, `watch`, `update`, `patch`) and `accesspolicies/status` (`update`, `patch`) — ship in `hack/dev/deployment.gateway.yaml` as of `531d224`, and the chart carries the same ones in `helm/cfgw-gateway-controller/templates/clusterrole.yaml`. Nothing to paste: the manifest you applied in Task 2 already has them. An install older than `531d224` is the exception — re-apply the file from this branch before going further.
 
-```yaml
-  - apiGroups:
-      - cfgw.dev
-    resources:
-      - accesspolicies
-    verbs:
-      - get
-      - list
-      - watch
-      - update
-      - patch
-  - apiGroups:
-      - cfgw.dev
-    resources:
-      - accesspolicies/status
-    verbs:
-      - update
-      - patch
-```
-
-then `kubectl apply -f hack/dev/deployment.gateway.yaml`. That re-applies the Deployment too, at the image pinned in the file — if you moved the image with `kubectl set image` in Task 1, point it back afterwards.
-
-Verify:
+Confirm with the service account the Deployment actually runs as:
 
 ```bash
-kubectl auth can-i list accesspolicies.cfgw.dev \
-  --as=system:serviceaccount:gateway:cfgw-gateway-controller -n demo
+SA=system:serviceaccount:gateway:cfgw-gateway-controller
+for verb in list update; do
+  kubectl auth can-i "$verb" accesspolicies.cfgw.dev --as="$SA" -n demo
+done
+kubectl auth can-i update accesspolicies.cfgw.dev/status --as="$SA" -n demo
 ```
 
-Expected: `yes`. If you skip this step, no `AccessPolicy` ever reconciles and the controller log repeats `cannot list resource "accesspolicies"` / `is forbidden` — the tunnel and routes keep working, which is what makes it easy to miss.
+Expected: `yes` three times — `list` and `update` on `accesspolicies`, and `update` on `accesspolicies/status`. If any is `no`, no `AccessPolicy` ever reconciles and the controller log shows a `forbidden` / `cannot list resource` error naming `accesspolicies` (the API server wraps the message, so read the resource it names rather than matching the wording). The tunnel and routes keep working either way, which is what makes it easy to miss.
 
 - [ ] **Step 3: Record the unprotected baseline**
 
@@ -305,12 +295,12 @@ Anything else is a real failure, and the reason says which:
 
 | `Programmed=False` reason | What is wrong |
 |---|---|
-| `TargetNotFound` | A `targetRef` names no `HTTPRoute` in this namespace. |
+| `TargetNotFound` | A `targetRef` names no `HTTPRoute` in this namespace. Normal when the policy is applied before its route — the policy keeps its finalizer from the first reconcile, so it is not stuck and needs no re-apply; it provisions as soon as the route appears. |
 | `NoServedHostnames` | The route exists but serves no hostname through a Gateway this controller owns — not `Accepted` on it, or its listener does not intersect its hostnames (Task 3). |
 | `InvalidRules` | No rule selects anyone — see Step 9. |
 | `Conflicted` | Another, older `AccessPolicy` owns the hostname — see Step 8. |
 
-No conditions at all, plus an `ensure access application ...` error in the log, is the token scope from Prerequisites.
+No conditions at all, plus an `ensure access application ...` error in the log, is a missing token scope — Prerequisites says which string means which of the two. Nothing was created, so fixing the token and letting the policy reconcile again is enough.
 
 - [ ] **Step 6: Check from outside the cluster**
 
@@ -333,7 +323,7 @@ A **failure** looks like this instead:
 HTTP/2 200
 ```
 
-with the app's own headers, and `curl -s https://echo.0xk3m.dev/` printing `hello from echo`. That means the edge served the application without Access: the policy is not `Programmed` (Step 5), the hostname is not one the Access app covers (check the `Domain` the controller logged), or the app was never created. Read the policy status and the controller log before changing anything.
+with the app's own headers, and `curl -s https://echo.0xk3m.dev/` printing `hello from echo`. That means the edge served the application without Access: the policy is not `Programmed` (Step 5), the hostname is not one the Access app covers (compare the `hostname` key the controller logged — the field Cloudflare calls `domain`), or the app was never created. Read the policy status and the controller log before changing anything.
 
 Access is enforced at the Cloudflare edge, not in the data plane. A request sent straight to the proxy Service (Task 4 Step 1, with `Host: echo.0xk3m.dev`) still reaches the backend unauthenticated — so keep the proxy Service cluster-internal and never treat an in-cluster `curl` as proof that a hostname is protected.
 
@@ -353,7 +343,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/   # 200
 curl -s https://echo.0xk3m.dev/                     # hello from echo
 ```
 
-The hostname is unprotected again, which is the point of the check: the app is gone, not merely detached.
+The hostname is unprotected again, which is the point of the check: the app is gone, not merely detached. The first live run saw one more `302` for a few seconds after the delete before the `200` settled — edge propagation, not a leftover app; re-run the `curl` rather than re-creating anything.
 
 If the policy stays `Terminating`, `DeleteAccessApp` is failing and the finalizer is doing its job — the log reads `teardown access policy ... delete access application <hostname>`; fix the Cloudflare error (usually the token scope) and it completes on the next reconcile. Do not remove the finalizer by hand; that orphans the application.
 
@@ -467,6 +457,24 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/   # 200
 ```
 
 Both objects may already have nothing to delete. `echo-other`'s application went in Step 9, and `deny-all` never had one; the finalizers release as soon as that is confirmed. `hack/dev/smoke-access.sh <hostname> <namespace>` runs the read-only half of Steps 5–6 (conditions plus the `302` assertion) without creating or deleting anything.
+
+### What the first live run showed
+
+The steps above were run end to end against a real zone (the author's `0xk3m.dev`, controller namespace `gateway`, `demo/echo`). What matched, recorded so a later run knows what correct looks like at the edge rather than only in the cluster:
+
+| Check | Observed |
+|---|---|
+| Baseline before any policy (Step 3) | `200` — the application answering |
+| Protected `curl` (Step 6) | `HTTP/2 302`, `location: https://<team>.cloudflareaccess.com/cdn-cgi/access/login/access-lab.0xk3m.dev?...` |
+| Application in the account | name `cfgw: access-lab.0xk3m.dev`, type `self_hosted`, `session_duration` `24h`, tags `[cfgw-managed, cfgw-cluster-<id>]` |
+| Policy on that application | name `cfgw: allow 0`, `decision` `allow`, `precedence` `1`, `include` `[{"email_domain":{"domain":"0xk3m.dev"}}]` |
+| After deleting the policy (Step 7) | one transient `302`, then `200` once the edge caught up |
+| After deleting the Gateway | `530`, no tunnel in the account, no `_cfgw_managed` DNS record left |
+
+Two findings that cost time on that run and are not visible from the source alone:
+
+- **The proxy image has to be pullable by the cluster, not just by your machine.** The per-Gateway proxy Deployment is built without `imagePullSecrets` (`pkg/gateway/proxy.go`), and only the controller Deployment carries one (`hack/dev/deployment.gateway.yaml`). Point `--proxy-image` at a private registry and the proxy pod sits in `ErrImagePull` / `ImagePullBackOff` with `failed to authorize: failed to fetch anonymous token ... 401 Unauthorized`, while the hostname answers `502` because the connector has no proxied backend. Workaround for a dev install, until the proxy learns to carry a secret: copy the registry pull secret into the Gateway's namespace, add it to `imagePullSecrets` on the per-Gateway ServiceAccount so the pods inherit it, and delete the stuck pod to let the Deployment recreate it. This is a known gap, not a misconfiguration to hunt.
+- **Access ownership tags are account-level and outlive the application.** `EnsureAccessApp` lists the account's Access tags and creates `cfgw-managed` and `cfgw-cluster-<id>` before it creates the app, because Cloudflare rejects a create whose tags do not exist yet (`12130`). So teardown removes the application but leaves the two tags behind with `app_count` 0; that is intended — the next policy reuses them — but "nothing left in Cloudflare" holds for tunnels, DNS and applications, not for these tags. It is also why the token needs the tags scope before any application exists (see Prerequisites).
 
 ---
 

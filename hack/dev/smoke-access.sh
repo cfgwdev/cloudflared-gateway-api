@@ -25,9 +25,14 @@ if [ "$#" -lt 1 ]; then
 fi
 
 HOST=$1
-HOST=${HOST#http://}
-HOST=${HOST#https://}
+HOST=${HOST#*://}
 HOST=${HOST%%/*}
+HOST=${HOST%%\?*}
+# Strip a trailing :port, keeping a bracketed IPv6 literal intact: only the
+# final ":digits" is a port.
+if [[ $HOST =~ ^(.*):([0-9]+)$ ]]; then
+  HOST=${BASH_REMATCH[1]}
+fi
 NS=${2:-default}
 
 case "$HOST" in
@@ -53,8 +58,11 @@ else
   while IFS= read -r policy; do
     [ -n "$policy" ] || continue
     echo "    ${policy#*/}"
-    kubectl -n "$NS" get "$policy" \
-      -o jsonpath='{range .status.conditions[*]}      {.type}={.status} reason={.reason}{"\n"}{end}'
+    if ! kubectl -n "$NS" get "$policy" \
+      -o jsonpath='{range .status.conditions[*]}      {.type}={.status} reason={.reason}{"\n"}{end}'; then
+      echo "FAIL: cannot read the status of ${policy#*/} in namespace $NS" >&2
+      exit 1
+    fi
   done <<<"$policies"
 fi
 
@@ -66,7 +74,9 @@ if ! headers=$(curl -sS -o /dev/null -D - --max-time 20 "https://$HOST/" | tr -d
   exit 1
 fi
 
-status=$(printf '%s\n' "$headers" | awk 'NR==1 {print $2}')
+# Take the last HTTP status line: a CONNECT proxy prepends its own
+# "HTTP/1.1 200 Connection established" to the header block.
+status=$(printf '%s\n' "$headers" | awk 'tolower($1) ~ /^http\// {code=$2} END {print code}')
 location=$(printf '%s\n' "$headers" | awk 'tolower($1) == "location:" {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
 
 if [ "$status" = "302" ] && [[ "$location" == *"$LOGIN_PATH"* ]]; then
