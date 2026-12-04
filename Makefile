@@ -45,10 +45,11 @@ setup-envtest:
 manifests:
 	controller-gen object paths=./apis/...
 	controller-gen crd paths=./apis/... output:crd:artifacts:config=config/crd/bases
-	{ echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
-	  echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
-	  cat config/crd/bases/cfgw.dev_gatewayclassconfigs.yaml; } \
-	  > helm/cloudflare-tunnel-ingress-controller/crds/cfgw.dev_gatewayclassconfigs.yaml
+	@for crd in config/crd/bases/*.yaml; do \
+	  { echo "# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand."; \
+	    echo "# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync."; \
+	    cat "$$crd"; } > "helm/cloudflare-tunnel-ingress-controller/crds/$$(basename $$crd)"; \
+	done
 
 # Compile the Grafana dashboards from jsonnet sources into plain files
 # under mixin/dist. Requires the jsonnet binary.

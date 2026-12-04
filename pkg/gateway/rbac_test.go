@@ -68,6 +68,27 @@ func TestShippedRBACAllowsRouteStatusWrites(t *testing.T) {
 	}
 }
 
+// The controller writes one RouteTable per Gateway, and the proxy watches it, so
+// the controller role needs write verbs on routetables. A missing rule here means
+// the compiled table is never created and the data plane serves 404 for
+// everything.
+func TestShippedRBACAllowsRouteTableWrites(t *testing.T) {
+	for _, path := range []string{
+		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../hack/dev/deployment.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			granted := verbsOf(t, string(body), "routetables")
+			for _, verb := range []string{"get", "list", "watch", "create", "update", "patch", "delete"} {
+				assert.Contains(t, granted, verb, "the routetables rule must grant %q", verb)
+			}
+		})
+	}
+}
+
 // verbsOf returns the verbs granted on resource by the rule that names it. The
 // files are Helm templates, so they are scanned rather than parsed.
 func verbsOf(t *testing.T, body string, resource string) map[string]bool {

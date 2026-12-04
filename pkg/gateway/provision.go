@@ -19,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -161,6 +162,10 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 		logger.Error(err, "left hostnames unpublished", "namespace", gw.Namespace, "name", gw.Name)
 	}
 
+	if err := r.ensureRouteTable(ctx, gw); err != nil {
+		return "", err
+	}
+
 	logger.V(1).Info("gateway data plane provisioned", "namespace", gw.Namespace, "name", gw.Name, "tunnel-id", tunnelID, "address", address)
 	return address, nil
 }
@@ -184,6 +189,9 @@ func (r *GatewayReconciler) teardown(ctx context.Context, gw *gatewayv1.Gateway)
 
 	if err := r.Provisioner.DeleteDNS(ctx, tunnel, r.teardownHostnames(ctx, gw)); err != nil {
 		return errors.Wrap(err, "delete gateway DNS records")
+	}
+	if err := r.deleteRouteTable(ctx, gw); err != nil {
+		return err
 	}
 
 	// Cloudflare refuses to delete a tunnel that still holds connections, and
@@ -300,6 +308,36 @@ func (r *GatewayReconciler) teardownHostnames(ctx context.Context, gw *gatewayv1
 		return hostnames
 	}
 	return dedupe(append(hostnames, served...))
+}
+
+// ensureRouteTable writes the compiled routing table the proxy of gw watches. It
+// is owned by the Gateway, so a deleted Gateway takes it with it.
+func (r *GatewayReconciler) ensureRouteTable(ctx context.Context, gw *gatewayv1.Gateway) error {
+	spec, err := CompileRouteTable(ctx, r.Client, gw, r.ClusterDomain)
+	if err != nil {
+		return errors.Wrap(err, "compile route table")
+	}
+
+	table := &cfgwv1.RouteTable{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: RouteTableName(gw)}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, table, func() error {
+		table.Labels = GatewayLabels(gw)
+		table.OwnerReferences = []metav1.OwnerReference{*gatewayOwnerReference(gw)}
+		table.Spec = *spec
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "write route table")
+	}
+	return nil
+}
+
+// deleteRouteTable removes the table of gw. The owner reference would collect it
+// too, but only where a garbage collector runs; teardown leaves nothing behind.
+func (r *GatewayReconciler) deleteRouteTable(ctx context.Context, gw *gatewayv1.Gateway) error {
+	table := &cfgwv1.RouteTable{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: RouteTableName(gw)}}
+	if err := r.Delete(ctx, table); err != nil && !apierrors.IsNotFound(err) {
+		return errors.Wrap(err, "delete route table")
+	}
+	return nil
 }
 
 // GatewayHostnames are the DNS names this Gateway owns, which is exactly what was

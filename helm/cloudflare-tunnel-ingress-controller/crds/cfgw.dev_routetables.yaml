@@ -1,0 +1,264 @@
+# Generated from apis/v1alpha1/ by controller-gen; do not edit by hand.
+# Copied from config/crd/bases/ by 'make manifests'. Keep the two in sync.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: routetables.cfgw.dev
+spec:
+  group: cfgw.dev
+  names:
+    kind: RouteTable
+    listKind: RouteTableList
+    plural: routetables
+    singular: routetable
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          RouteTable is the per-Gateway routing table the proxy serves. It is owned by
+          its Gateway, so it is garbage collected with it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              RouteTableSpec is the compiled routing decision for one Gateway: every route
+              that attaches to it, already in the order the data plane must evaluate them.
+              It is the only contract between the control plane and the proxy, so the proxy
+              never reads Gateway API objects and never sorts anything.
+            properties:
+              rules:
+                description: 'Rules are in Gateway API precedence order: the first
+                  match wins.'
+                items:
+                  description: |-
+                    CompiledRule is one HTTPRoute match, expanded from a route rule, with the
+                    filters and backends that apply to it.
+                  properties:
+                    backends:
+                      description: |-
+                        Backends are the targets of this rule. An empty list is a rule that
+                        resolves to nothing.
+                      items:
+                        description: CompiledBackend is one target of a rule. Weight
+                          0 means never selected.
+                        properties:
+                          target:
+                            description: |-
+                              Target is the in-cluster URL, for example
+                              "http://svc.shop.svc.cluster.local:80".
+                            type: string
+                          weight:
+                            description: Weight is the relative share of traffic,
+                              defaulting to 1.
+                            format: int32
+                            type: integer
+                        required:
+                        - target
+                        type: object
+                      type: array
+                    filters:
+                      description: Filters are applied in the order the Gateway API
+                        defines them.
+                      properties:
+                        requestHeaderModifier:
+                          description: CompiledHeaderModifier sets, adds and removes
+                            headers, in that order.
+                          properties:
+                            add:
+                              items:
+                                description: CompiledHeader is one header name/value
+                                  pair.
+                                properties:
+                                  name:
+                                    type: string
+                                  value:
+                                    type: string
+                                required:
+                                - name
+                                - value
+                                type: object
+                              type: array
+                            remove:
+                              items:
+                                type: string
+                              type: array
+                            set:
+                              items:
+                                description: CompiledHeader is one header name/value
+                                  pair.
+                                properties:
+                                  name:
+                                    type: string
+                                  value:
+                                    type: string
+                                required:
+                                - name
+                                - value
+                                type: object
+                              type: array
+                          type: object
+                        requestRedirect:
+                          description: CompiledRedirect answers the request with a
+                            redirect instead of proxying it.
+                          properties:
+                            hostname:
+                              type: string
+                            port:
+                              format: int32
+                              type: integer
+                            replaceFullPath:
+                              type: string
+                            replacePrefixMatch:
+                              type: string
+                            scheme:
+                              type: string
+                            statusCode:
+                              format: int32
+                              type: integer
+                          type: object
+                        responseHeaderModifier:
+                          description: CompiledHeaderModifier sets, adds and removes
+                            headers, in that order.
+                          properties:
+                            add:
+                              items:
+                                description: CompiledHeader is one header name/value
+                                  pair.
+                                properties:
+                                  name:
+                                    type: string
+                                  value:
+                                    type: string
+                                required:
+                                - name
+                                - value
+                                type: object
+                              type: array
+                            remove:
+                              items:
+                                type: string
+                              type: array
+                            set:
+                              items:
+                                description: CompiledHeader is one header name/value
+                                  pair.
+                                properties:
+                                  name:
+                                    type: string
+                                  value:
+                                    type: string
+                                required:
+                                - name
+                                - value
+                                type: object
+                              type: array
+                          type: object
+                        urlRewrite:
+                          description: CompiledRewrite rewrites the request before
+                            proxying it.
+                          properties:
+                            hostname:
+                              type: string
+                            replaceFullPath:
+                              type: string
+                            replacePrefixMatch:
+                              type: string
+                          type: object
+                      type: object
+                    hostnames:
+                      description: Hostnames are the names this rule serves, exact
+                        or wildcard ("*.ex.com").
+                      items:
+                        type: string
+                      type: array
+                    match:
+                      description: Match is the request predicate.
+                      properties:
+                        headers:
+                          description: Headers are header matches, all of which must
+                            hold.
+                          items:
+                            description: CompiledMatchValue is a name/value predicate.
+                              An empty Type means Exact.
+                            properties:
+                              name:
+                                type: string
+                              type:
+                                description: Type is Exact or RegularExpression.
+                                enum:
+                                - Exact
+                                - RegularExpression
+                                type: string
+                              value:
+                                type: string
+                            required:
+                            - name
+                            - value
+                            type: object
+                          type: array
+                        method:
+                          description: Method matches the HTTP method exactly. Nil
+                            matches any method.
+                          type: string
+                        pathType:
+                          description: PathType is the Gateway API path match type.
+                          enum:
+                          - Exact
+                          - PathPrefix
+                          - RegularExpression
+                          type: string
+                        pathValue:
+                          description: |-
+                            PathValue is the path the type is applied to. Empty means the default
+                            "PathPrefix /".
+                          type: string
+                        queryParams:
+                          description: QueryParams are query parameter matches, all
+                            of which must hold.
+                          items:
+                            description: CompiledMatchValue is a name/value predicate.
+                              An empty Type means Exact.
+                            properties:
+                              name:
+                                type: string
+                              type:
+                                description: Type is Exact or RegularExpression.
+                                enum:
+                                - Exact
+                                - RegularExpression
+                                type: string
+                              value:
+                                type: string
+                            required:
+                            - name
+                            - value
+                            type: object
+                          type: array
+                      type: object
+                  type: object
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true

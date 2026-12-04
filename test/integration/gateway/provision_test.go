@@ -126,6 +126,10 @@ func TestTeardownDeletesRemoteStateBeforeFinalizer(t *testing.T) {
 	assert.Equal(t, []string{"teardown-default.example.com"}, provisioner.removedHostnames(),
 		"teardown must remove the address it published")
 	assert.Empty(t, getGatewayOrNil(t, "teardown").Finalizers, "the finalizer must be released once the tunnel is gone")
+
+	table := &cfgwv1.RouteTable{}
+	err := k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: gateway.RouteTableName(gw)}, table)
+	assert.True(t, apierrors.IsNotFound(err), "teardown must remove the routing table, not leave it to a garbage collector")
 }
 
 // A Cloudflare outage during teardown must keep the finalizer and retry: dropping
@@ -603,4 +607,47 @@ func TestHostnameConflictDoesNotUnprogramGateway(t *testing.T) {
 	require.NotEmpty(t, recorded, "the conflict was not reported as an event")
 	assert.Equal(t, "DNSConflict", recorded[0].reason)
 	assert.Contains(t, recorded[0].note, "shop.example.com")
+}
+
+// The RouteTable is the only contract the proxy reads, so a reconciled Gateway
+// must always have written one, owned by it and already in precedence order.
+func TestRouteTableWrittenForGateway(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-routetable", "test-routetable-config", "example.com")
+	gw := createGateway(t, "test-routetable", "rt-gw")
+	createBackendService(t, "default", "app")
+
+	exact := createRoute(t, "default", "exact-route", types.NamespacedName{Name: "rt-gw"})
+	exact.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{
+		Path: &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchExact), Value: ptr.To("/api")},
+	}}
+	require.NoError(t, k8sClient.Update(testCtx, exact), "give the route an exact match")
+	reconcileRoute(t, "default", "exact-route")
+
+	prefix := createRoute(t, "default", "prefix-route", types.NamespacedName{Name: "rt-gw"})
+	prefix.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{
+		Path: &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchPathPrefix), Value: ptr.To("/api")},
+	}}
+	require.NoError(t, k8sClient.Update(testCtx, prefix), "give the route a prefix match")
+	reconcileRoute(t, "default", "prefix-route")
+
+	reconcileWith(t, reconciler, "rt-gw")
+	reconcileWith(t, reconciler, "rt-gw")
+
+	table := getRouteTable(t, "default", gateway.RouteTableName(gw))
+	assertOwnedByGateway(t, table, gw)
+	require.Len(t, table.Spec.Rules, 2)
+	assert.Equal(t, string(gatewayv1.PathMatchExact), table.Spec.Rules[0].Match.PathType)
+	assert.Equal(t, string(gatewayv1.PathMatchPathPrefix), table.Spec.Rules[1].Match.PathType)
+	assert.Equal(t, "http://app.default.svc.cluster.local:80", table.Spec.Rules[0].Backends[0].Target)
+}
+
+func getRouteTable(t *testing.T, namespace string, name string) *cfgwv1.RouteTable {
+	t.Helper()
+
+	table := &cfgwv1.RouteTable{}
+	require.NoError(t, k8sClient.Get(testCtx, types.NamespacedName{Namespace: namespace, Name: name}, table), "get RouteTable %q", name)
+	return table
 }
