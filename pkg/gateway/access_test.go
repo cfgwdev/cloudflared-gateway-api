@@ -82,6 +82,39 @@ func TestAccessSelectorlessRulesEmitNoPolicy(t *testing.T) {
 	}
 }
 
+// An empty selector value selects nobody. Admission rejects it with MinLength, but
+// a spec that reached the controller without admission must not emit an include
+// term Cloudflare rejects — the create would fail after replaceAccessPolicies had
+// already deleted the previous ones, leaving the hostname with no policy at all.
+func TestAccessEmptySelectorValuesEmitNoPolicy(t *testing.T) {
+	for name, rule := range map[string]cfgwv1.AccessRule{
+		"email":         {Decision: cfgwv1.AccessDecisionAllow, Emails: []string{""}},
+		"email-domain":  {Decision: cfgwv1.AccessDecisionAllow, EmailDomains: []string{""}},
+		"service-token": {Decision: cfgwv1.AccessDecisionAllow, ServiceTokens: []string{""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{rule}})
+
+			require.Empty(t, pols)
+		})
+	}
+}
+
+// An empty value among real ones is dropped, not sent: the policy keeps the terms
+// that select somebody instead of being rejected wholesale.
+func TestAccessEmptySelectorValueIsDroppedAmongValidOnes(t *testing.T) {
+	pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision:     cfgwv1.AccessDecisionAllow,
+		Emails:       []string{"", "a@x.io"},
+		EmailDomains: []string{""},
+	}}})
+
+	require.Len(t, pols, 1)
+	raw, err := json.Marshal(pols[0].Include)
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"email":{"email":"a@x.io"}}]`, string(raw))
+}
+
 func TestAccessSelectorlessRuleIsDroppedAmongValidRules(t *testing.T) {
 	pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{
 		{Decision: cfgwv1.AccessDecisionAllow, Emails: []string{"a@x.io"}},

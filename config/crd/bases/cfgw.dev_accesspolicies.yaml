@@ -65,11 +65,13 @@ spec:
                       description: EmailDomains are the domains whose addresses this
                         rule applies to.
                       items:
+                        minLength: 1
                         type: string
                       type: array
                     emails:
                       description: Emails are the addresses this rule applies to.
                       items:
+                        minLength: 1
                         type: string
                       type: array
                     everyone:
@@ -82,6 +84,7 @@ spec:
                         ServiceTokens are the Cloudflare Access service token client IDs this
                         rule applies to.
                       items:
+                        minLength: 1
                         type: string
                       type: array
                   type: object

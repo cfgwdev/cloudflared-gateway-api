@@ -32,11 +32,13 @@ type AccessRule struct {
 
 	// Emails are the addresses this rule applies to.
 	//
+	// +kubebuilder:validation:items:MinLength=1
 	// +optional
 	Emails []string `json:"emails,omitempty"`
 
 	// EmailDomains are the domains whose addresses this rule applies to.
 	//
+	// +kubebuilder:validation:items:MinLength=1
 	// +optional
 	EmailDomains []string `json:"emailDomains,omitempty"`
 
@@ -49,6 +51,7 @@ type AccessRule struct {
 	// ServiceTokens are the Cloudflare Access service token client IDs this
 	// rule applies to.
 	//
+	// +kubebuilder:validation:items:MinLength=1
 	// +optional
 	ServiceTokens []string `json:"serviceTokens,omitempty"`
 }
