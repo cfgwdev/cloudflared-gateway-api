@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 type rootCmdFlags struct {
@@ -59,6 +60,9 @@ func newScheme() (*runtime.Scheme, error) {
 		return nil, err
 	}
 	if err := gatewayv1.Install(s); err != nil {
+		return nil, err
+	}
+	if err := gatewayv1beta1.Install(s); err != nil {
 		return nil, err
 	}
 	if err := cfgwv1.AddToScheme(s); err != nil {
@@ -200,8 +204,14 @@ func main() {
 				CloudflaredReplicas:          options.cloudflaredReplicaCount,
 				CloudflaredCustomization:     customization,
 				CloudflaredCustomizationHash: customizationHash,
+				Recorder:                     mgr.GetEventRecorder("gateway-controller"),
 			}).SetupWithManager(mgr); err != nil {
 				logger.Error(err, "unable to set up gateway controller")
+				os.Exit(1)
+			}
+
+			if err := (&gateway.HTTPRouteReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+				logger.Error(err, "unable to set up httproute controller")
 				os.Exit(1)
 			}
 

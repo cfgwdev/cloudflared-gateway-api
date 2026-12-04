@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 var (
@@ -57,6 +58,10 @@ func runSuite(m *testing.M) int {
 	}
 	if err := gatewayv1.Install(testScheme); err != nil {
 		fmt.Fprintf(os.Stderr, "gateway integration suite: unable to register gateway-api scheme: %v\n", err)
+		return 1
+	}
+	if err := gatewayv1beta1.Install(testScheme); err != nil {
+		fmt.Fprintf(os.Stderr, "gateway integration suite: unable to register gateway-api v1beta1 scheme: %v\n", err)
 		return 1
 	}
 	if err := cfgwv1.AddToScheme(testScheme); err != nil {

@@ -7,12 +7,14 @@ import (
 	"time"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
+	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/controller"
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -143,12 +145,31 @@ func (r *GatewayReconciler) provision(ctx context.Context, gw *gatewayv1.Gateway
 		return "", errors.Wrap(err, "set tunnel catch-all")
 	}
 
-	if err := r.Provisioner.EnsureDNS(ctx, tunnel, []string{address}); err != nil {
-		return "", errors.Wrapf(err, "publish DNS record for %s", address)
+	hostnames, err := ServedHostnames(ctx, r.Client, gw, strings.TrimSpace(config.Spec.BaseDomain))
+	if err != nil {
+		return "", err
+	}
+	if err := r.Provisioner.EnsureDNS(ctx, tunnel, hostnames); err != nil {
+		// A hostname another tunnel owns, or one outside every zone this account
+		// manages, leaves the Gateway itself healthy: its address was written, so
+		// failing the whole provision would report a working Gateway as broken and
+		// retry the same conflict forever.
+		if !isUnpublishableHostname(err) {
+			return "", errors.Wrapf(err, "publish DNS records for %s", strings.Join(hostnames, ", "))
+		}
+		r.warn(gw, "DNSConflict", err.Error())
+		logger.Error(err, "left hostnames unpublished", "namespace", gw.Namespace, "name", gw.Name)
 	}
 
 	logger.V(1).Info("gateway data plane provisioned", "namespace", gw.Namespace, "name", gw.Name, "tunnel-id", tunnelID, "address", address)
 	return address, nil
+}
+
+// isUnpublishableHostname reports an error that concerns individual hostnames
+// rather than the Gateway.
+func isUnpublishableHostname(err error) bool {
+	return errors.Is(err, cloudflarecontroller.ErrHostnameOwnedByAnotherTunnel) ||
+		errors.Is(err, cloudflarecontroller.ErrHostnameOutsideManagedZones)
 }
 
 // teardown removes the remote state of gw. DNS goes first: a tunnel deletion
@@ -161,7 +182,7 @@ func (r *GatewayReconciler) teardown(ctx context.Context, gw *gatewayv1.Gateway)
 		ID:   gw.Annotations[TunnelIDAnnotation],
 	}
 
-	if err := r.Provisioner.DeleteDNS(ctx, tunnel, GatewayHostnames(gw)); err != nil {
+	if err := r.Provisioner.DeleteDNS(ctx, tunnel, r.teardownHostnames(ctx, gw)); err != nil {
 		return errors.Wrap(err, "delete gateway DNS records")
 	}
 
@@ -202,6 +223,83 @@ func (r *GatewayReconciler) stopConnector(ctx context.Context, gw *gatewayv1.Gat
 		return errors.Wrap(err, "stop cloudflared connector")
 	}
 	return nil
+}
+
+// ServedHostnames is every DNS name this Gateway publishes: its own address, plus
+// the hostnames of each route that attaches to it and resolves. A route that
+// attaches but cannot resolve a backend is excluded, because publishing its name
+// would send traffic to a Gateway that cannot serve it.
+func ServedHostnames(ctx context.Context, c client.Reader, gw *gatewayv1.Gateway, baseDomain string) ([]string, error) {
+	var hostnames []string
+	if strings.TrimSpace(baseDomain) != "" {
+		hostnames = append(hostnames, GatewayAddressHostname(gw, baseDomain))
+	}
+
+	routes := &gatewayv1.HTTPRouteList{}
+	if err := c.List(ctx, routes); err != nil {
+		return nil, errors.Wrap(err, "list HTTPRoutes")
+	}
+
+	for i := range routes.Items {
+		route := &routes.Items[i]
+		refs := parentRefsToGateway(route, gw)
+		if len(refs) == 0 {
+			continue
+		}
+
+		routeNs, err := readNamespace(ctx, c, route.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		for _, ref := range refs {
+			if !routeAcceptedOn(route, ref) || !routeResolvedOn(route, ref) {
+				continue
+			}
+			for _, listener := range AttachedListeners(gw, route, routeNs, ref) {
+				names, ok := IntersectingHostnames(listener, route)
+				if !ok {
+					continue
+				}
+				hostnames = append(hostnames, names...)
+			}
+		}
+	}
+	return dedupe(hostnames), nil
+}
+
+// routeResolvedOn reports whether the route's own status says every reference it
+// makes could be resolved.
+func routeResolvedOn(route *gatewayv1.HTTPRoute, ref *gatewayv1.ParentReference) bool {
+	for i := range route.Status.Parents {
+		parent := &route.Status.Parents[i]
+		if parent.ControllerName != ControllerName || !sameParentRef(route, parent.ParentRef, *ref) {
+			continue
+		}
+		condition := meta.FindStatusCondition(parent.Conditions, string(gatewayv1.RouteConditionResolvedRefs))
+		return condition != nil && condition.Status == metav1.ConditionTrue
+	}
+	return false
+}
+
+// teardownHostnames is everything the Gateway may have published. Deletion is
+// scoped to records this tunnel owns, so an over-broad list is safe, and a
+// Gateway whose class configuration is already gone still deletes what its status
+// remembers.
+func (r *GatewayReconciler) teardownHostnames(ctx context.Context, gw *gatewayv1.Gateway) []string {
+	hostnames := GatewayHostnames(gw)
+
+	config, err := r.resolveClassConfig(ctx, gw)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("unable to resolve the class configuration while tearing down, deleting the recorded hostnames only", "gateway", gw.Name, "error", err)
+		return hostnames
+	}
+
+	served, err := ServedHostnames(ctx, r.Client, gw, strings.TrimSpace(config.Spec.BaseDomain))
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("unable to recompute the served hostnames while tearing down", "gateway", gw.Name, "error", err)
+		return hostnames
+	}
+	return dedupe(append(hostnames, served...))
 }
 
 // GatewayHostnames are the DNS names this Gateway owns, which is exactly what was

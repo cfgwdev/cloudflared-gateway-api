@@ -189,7 +189,7 @@ func (t *TunnelClient) updateDNSCNAMERecord(ctx context.Context, exposures []exp
 			t.logger.V(3).Info("DNS management disabled for exposure, skipping DNS reconciliation", "hostname", item.Hostname)
 			continue
 		} else {
-			return errors.Errorf("hostname %s not belong to any zone", item.Hostname)
+			return errors.Wrapf(ErrHostnameOutsideManagedZones, "hostname %s does not belong to any zone this account manages", item.Hostname)
 		}
 	}
 
@@ -212,7 +212,7 @@ func (t *TunnelClient) updateDNSCNAMERecordForZone(ctx context.Context, exposure
 		return err
 	}
 
-	toCreate, toUpdate, toDelete, err := syncDNSRecord(t.logger, exposures, cnameDnsRecords, txtDnsRecords, t.tunnelId, t.tunnelName)
+	toCreate, toUpdate, toDelete, conflicts, err := syncDNSRecord(t.logger, exposures, cnameDnsRecords, txtDnsRecords, t.tunnelId, t.tunnelName)
 	if err != nil {
 		return errors.Wrap(err, "sync DNS records")
 	}
@@ -261,6 +261,10 @@ func (t *TunnelClient) updateDNSCNAMERecordForZone(ctx context.Context, exposure
 			return errors.Wrapf(err, "update DNS record for zone %s, hostname %s", zone.Name, item.OldRecord.Name)
 		}
 		metrics.DNSRecordOperations.WithLabelValues("update", item.Type).Inc()
+	}
+
+	if len(conflicts) > 0 {
+		return &HostnameConflictError{Hostnames: conflicts}
 	}
 
 	// Migrate legacy comment-based records (separate from normal sync)
@@ -466,7 +470,7 @@ func (t *TunnelClient) deleteDNSRecordsForZone(ctx context.Context, hostnames []
 	// An empty exposure list turns the tested sync into a pure delete planner:
 	// it only proposes deletions for records whose ownership TXT matches this
 	// tunnel, which is what keeps a teardown from removing someone else's record.
-	_, _, toDelete, err := syncDNSRecord(t.logger, nil, ownedCNAMEs, ownedTXTs, t.tunnelId, t.tunnelName)
+	_, _, toDelete, _, err := syncDNSRecord(t.logger, nil, ownedCNAMEs, ownedTXTs, t.tunnelId, t.tunnelName)
 	if err != nil {
 		return errors.Wrap(err, "plan DNS record deletions")
 	}

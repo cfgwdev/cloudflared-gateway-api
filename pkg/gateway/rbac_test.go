@@ -39,6 +39,35 @@ func TestShippedRBACAllowsReadingTheClusterIdentity(t *testing.T) {
 	assert.Contains(t, verbsOf(t, string(body), "namespaces"), "get")
 }
 
+// The route reconciler writes httproutes/status and reads httproutes,
+// referencegrants and namespaces. A missing verb here is a 403 the cached client
+// turns into a silently empty list, or a reconcile that can never report.
+func TestShippedRBACAllowsRouteStatusWrites(t *testing.T) {
+	expected := map[string][]string{
+		"httproutes":        {"get", "list", "watch"},
+		"httproutes/status": {"update", "patch"},
+		"referencegrants":   {"get", "list", "watch"},
+		"namespaces":        {"get", "list", "watch"},
+	}
+
+	for _, path := range []string{
+		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../hack/dev/deployment.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			for resource, verbs := range expected {
+				granted := verbsOf(t, string(body), resource)
+				for _, verb := range verbs {
+					assert.Contains(t, granted, verb, "the %s rule must grant %q", resource, verb)
+				}
+			}
+		})
+	}
+}
+
 // verbsOf returns the verbs granted on resource by the rule that names it. The
 // files are Helm templates, so they are scanned rather than parsed.
 func verbsOf(t *testing.T, body string, resource string) map[string]bool {

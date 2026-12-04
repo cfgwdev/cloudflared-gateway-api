@@ -117,12 +117,16 @@ func (s *OrphanSweeper) live(ctx context.Context) (sets.Set[string], sets.Set[st
 		}
 		tunnels.Insert(TunnelName(gw))
 
-		// The hostname is derived from the spec, not only from the status: a
-		// record whose status write has not landed yet is still ours to keep.
+		// Hostnames are recomputed from the spec and the attached routes, not
+		// only from the status: a record whose status write has not landed yet is
+		// still ours to keep, and a route hostname is only published by the
+		// Gateway reconciler.
 		hostnames.Insert(GatewayHostnames(gw)...)
-		if baseDomain := baseDomains[className]; baseDomain != "" {
-			hostnames.Insert(GatewayAddressHostname(gw, baseDomain))
+		served, err := ServedHostnames(ctx, s.Client, gw, baseDomains[className])
+		if err != nil {
+			return nil, nil, err
 		}
+		hostnames.Insert(served...)
 	}
 	return tunnels, hostnames, nil
 }

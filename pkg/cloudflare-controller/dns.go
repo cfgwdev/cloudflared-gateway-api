@@ -56,16 +56,18 @@ func syncDNSRecord(
 	existedTXTRecords []cloudflare.DNSRecord,
 	tunnelId string,
 	tunnelName string,
-) ([]DNSOperationCreate, []DNSOperationUpdate, []DNSOperationDelete, error) {
+) ([]DNSOperationCreate, []DNSOperationUpdate, []DNSOperationDelete, []string, error) {
 	effectiveExposures := exposure.Active(exposures)
 
 	var toCreate []DNSOperationCreate
 	var toUpdate []DNSOperationUpdate
 	var toDelete []DNSOperationDelete
+	// hostnames this tunnel wanted but does not own: reported, never taken over.
+	var conflicts []string
 
 	expectedTXTContent, err := renderTXTContent(tunnelName)
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "render managed record TXT content")
+		return nil, nil, nil, nil, errors.Wrap(err, "render managed record TXT content")
 	}
 
 	// Create or update CNAME/TXT records for active exposures
@@ -103,19 +105,32 @@ func syncDNSRecord(
 		// Handle CNAME record
 		containsCNAME, oldCNAME := dnsRecordsContainsHostname(existedCNAMERecords, item.Hostname)
 		if containsCNAME {
-			// Check if this record is managed by this controller
-			hasTXTRecord, _ := dnsRecordsContainsHostname(existedTXTRecords, txtRecordName)
-			if !hasTXTRecord {
+			// Ownership is the TXT content, not the name: a record whose TXT names
+			// another tunnel belongs to that tunnel, and repointing it would make
+			// two Gateways overwrite each other on every reconcile.
+			ownedByThisTunnel, _ := findMatchingTXTRecord(existedTXTRecords, txtRecordName, expectedTXTContent)
+			if !ownedByThisTunnel {
+				hasTXTRecord, _ := dnsRecordsContainsHostname(existedTXTRecords, txtRecordName)
+				if hasTXTRecord {
+					conflicts = append(conflicts, item.Hostname)
+					logger.Info("hostname is owned by another tunnel, leaving it alone",
+						"hostname", item.Hostname,
+						"existing-content", oldCNAME.Content,
+					)
+					continue
+				}
 				logger.Info("WARNING: overriding DNS record not managed by this controller",
 					"hostname", item.Hostname,
 					"existing-content", oldCNAME.Content,
 				)
 			}
-			toUpdate = append(toUpdate, DNSOperationUpdate{
-				OldRecord: oldCNAME,
-				Type:      "CNAME",
-				Content:   tunnelDomain(tunnelId),
-			})
+			if oldCNAME.Content != tunnelDomain(tunnelId) {
+				toUpdate = append(toUpdate, DNSOperationUpdate{
+					OldRecord: oldCNAME,
+					Type:      "CNAME",
+					Content:   tunnelDomain(tunnelId),
+				})
+			}
 		} else {
 			toCreate = append(toCreate, DNSOperationCreate{
 				Hostname: item.Hostname,
@@ -127,11 +142,13 @@ func syncDNSRecord(
 		// Handle TXT record
 		containsTXT, oldTXT := dnsRecordsContainsHostname(existedTXTRecords, txtRecordName)
 		if containsTXT {
-			toUpdate = append(toUpdate, DNSOperationUpdate{
-				OldRecord: oldTXT,
-				Type:      "TXT",
-				Content:   expectedTXTContent,
-			})
+			if oldTXT.Content != expectedTXTContent {
+				toUpdate = append(toUpdate, DNSOperationUpdate{
+					OldRecord: oldTXT,
+					Type:      "TXT",
+					Content:   expectedTXTContent,
+				})
+			}
 		} else {
 			toCreate = append(toCreate, DNSOperationCreate{
 				Hostname: txtRecordName,
@@ -163,7 +180,7 @@ func syncDNSRecord(
 		}
 	}
 
-	return toCreate, toUpdate, toDelete, nil
+	return toCreate, toUpdate, toDelete, conflicts, nil
 }
 
 // migrateLegacyDNSRecords handles migration from the old comment-based ownership to TXT-based ownership.
@@ -278,3 +295,26 @@ func parseTXTContent(content string) (*ManagedRecordTXTContent, error) {
 	}
 	return &result, nil
 }
+
+// HostnameConflictError reports hostnames this tunnel wanted but that another
+// tunnel already owns. They are left untouched: the owner keeps serving them, and
+// the loser reports the conflict instead of silently stealing traffic.
+type HostnameConflictError struct {
+	Hostnames []string
+}
+
+func (e *HostnameConflictError) Error() string {
+	return fmt.Sprintf("hostname(s) %s are owned by another tunnel; check for a duplicate route hostname on another Gateway",
+		strings.Join(e.Hostnames, ", "))
+}
+
+// Unwrap lets callers test for the conflict with errors.Is.
+func (e *HostnameConflictError) Unwrap() error { return ErrHostnameOwnedByAnotherTunnel }
+
+// ErrHostnameOwnedByAnotherTunnel is the sentinel behind HostnameConflictError.
+var ErrHostnameOwnedByAnotherTunnel = errors.New("hostname owned by another tunnel")
+
+// ErrHostnameOutsideManagedZones marks a hostname the account's zones cannot
+// publish. Like an ownership conflict it is a per-hostname problem, not a
+// failure of the object that asked for it.
+var ErrHostnameOutsideManagedZones = errors.New("hostname is outside the zones this account manages")
