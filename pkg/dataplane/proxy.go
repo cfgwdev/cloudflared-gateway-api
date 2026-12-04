@@ -48,28 +48,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, ok := firstBackend(rule)
+	// Filters run before backend selection: a redirect answers the request
+	// itself, and a rewrite changes what the backend is asked for.
+	redirect, err := ApplyRequestFilters(r, rule)
+	if err != nil {
+		http.Error(w, "invalid route filter", http.StatusInternalServerError)
+		return
+	}
+	if redirect != nil {
+		redirect.write(w)
+		return
+	}
+
+	target, ok := pickBackend(rule)
 	if !ok {
 		http.Error(w, "no backend available for this route", http.StatusServiceUnavailable)
 		return
 	}
 
-	h.proxyTo(w, r, target)
+	h.proxyTo(w, r, target, rule.Filters)
 }
 
-// firstBackend picks the first backend that may receive traffic. Weighted
-// selection replaces this when a rule carries more than one weight.
-func firstBackend(rule *cfgwv1.CompiledRule) (string, bool) {
-	for i := range rule.Backends {
-		if rule.Backends[i].Target == "" || rule.Backends[i].Weight == 0 {
-			continue
-		}
-		return rule.Backends[i].Target, true
-	}
-	return "", false
-}
-
-func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string) {
+func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string, filters cfgwv1.CompiledFilters) {
 	destination, err := url.Parse(target)
 	if err != nil {
 		http.Error(w, "invalid backend target", http.StatusBadGateway)
@@ -84,11 +84,15 @@ func (h *Handler) proxyTo(w http.ResponseWriter, r *http.Request, target string)
 			request.Out.Host = request.In.Host
 			// SetXForwarded derives proto and port from the in-cluster hop; the
 			// client's own values are what a backend needs.
-			if info, ok := request.In.Context().Value(requestInfoKey{}).(requestInfo); ok {
+			if info := requestInfoFrom(request.In); info.scheme != "" {
 				request.Out.Header.Set("X-Forwarded-Proto", info.scheme)
 				request.Out.Header.Set("X-Forwarded-Host", info.host)
 				request.Out.Header.Set("X-Forwarded-Port", info.port)
 			}
+		},
+		ModifyResponse: func(response *http.Response) error {
+			ApplyResponseFilters(response, filters)
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)

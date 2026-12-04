@@ -162,3 +162,71 @@ func TestBackendWeightIsCarried(t *testing.T) {
 	assert.EqualValues(t, 3, backends[0].Weight)
 	assert.EqualValues(t, 0, backends[1].Weight, "weight 0 is carried, and the proxy never selects it")
 }
+
+// Every filter the proxy implements must survive the translation: the CRD is the
+// only thing the data plane reads, so a dropped filter is a silently ignored
+// route.
+func TestFiltersAreCompiled(t *testing.T) {
+	rule := gatewayv1.HTTPRouteRule{Filters: []gatewayv1.HTTPRouteFilter{
+		{
+			Type: gatewayv1.HTTPRouteFilterRequestHeaderModifier,
+			RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+				Set:    []gatewayv1.HTTPHeader{{Name: "X-Set", Value: "set"}},
+				Add:    []gatewayv1.HTTPHeader{{Name: "X-Add", Value: "add"}},
+				Remove: []string{"X-Remove"},
+			},
+		},
+		{
+			Type: gatewayv1.HTTPRouteFilterResponseHeaderModifier,
+			ResponseHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+				Set: []gatewayv1.HTTPHeader{{Name: "X-Response", Value: "yes"}},
+			},
+		},
+		{
+			Type: gatewayv1.HTTPRouteFilterURLRewrite,
+			URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+				Hostname: ptr.To(gatewayv1.PreciseHostname("backend.example.com")),
+				Path:     &gatewayv1.HTTPPathModifier{Type: gatewayv1.PrefixMatchHTTPPathModifier, ReplacePrefixMatch: ptr.To("/")},
+			},
+		},
+		{
+			Type: gatewayv1.HTTPRouteFilterRequestRedirect,
+			RequestRedirect: &gatewayv1.HTTPRequestRedirectFilter{
+				Scheme:     ptr.To("https"),
+				Hostname:   ptr.To(gatewayv1.PreciseHostname("secure.example.com")),
+				Port:       ptr.To(gatewayv1.PortNumber(8443)),
+				StatusCode: ptr.To(301),
+			},
+		},
+	}}
+
+	filters := compiledFilters(rule)
+
+	require.NotNil(t, filters.RequestHeaderModifier)
+	assert.Equal(t, []cfgwv1.CompiledHeader{{Name: "X-Set", Value: "set"}}, filters.RequestHeaderModifier.Set)
+	assert.Equal(t, []cfgwv1.CompiledHeader{{Name: "X-Add", Value: "add"}}, filters.RequestHeaderModifier.Add)
+	assert.Equal(t, []string{"X-Remove"}, filters.RequestHeaderModifier.Remove)
+
+	require.NotNil(t, filters.ResponseHeaderModifier)
+	assert.Equal(t, []cfgwv1.CompiledHeader{{Name: "X-Response", Value: "yes"}}, filters.ResponseHeaderModifier.Set)
+
+	require.NotNil(t, filters.URLRewrite)
+	assert.Equal(t, "backend.example.com", *filters.URLRewrite.Hostname)
+	assert.Equal(t, "/", *filters.URLRewrite.ReplacePrefixMatch)
+
+	require.NotNil(t, filters.RequestRedirect)
+	assert.Equal(t, "https", *filters.RequestRedirect.Scheme)
+	assert.Equal(t, "secure.example.com", *filters.RequestRedirect.Hostname)
+	assert.EqualValues(t, 8443, *filters.RequestRedirect.Port)
+	assert.EqualValues(t, 301, *filters.RequestRedirect.StatusCode)
+}
+
+// A filter the proxy does not implement is dropped rather than guessed at.
+func TestUnknownFilterIsDropped(t *testing.T) {
+	rule := gatewayv1.HTTPRouteRule{Filters: []gatewayv1.HTTPRouteFilter{
+		{Type: gatewayv1.HTTPRouteFilterExtensionRef},
+		{Type: gatewayv1.HTTPRouteFilterRequestMirror},
+	}}
+
+	assert.Equal(t, cfgwv1.CompiledFilters{}, compiledFilters(rule))
+}
