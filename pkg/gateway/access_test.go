@@ -91,6 +91,8 @@ func TestAccessEmptySelectorValuesEmitNoPolicy(t *testing.T) {
 		"email":         {Decision: cfgwv1.AccessDecisionAllow, Emails: []string{""}},
 		"email-domain":  {Decision: cfgwv1.AccessDecisionAllow, EmailDomains: []string{""}},
 		"service-token": {Decision: cfgwv1.AccessDecisionAllow, ServiceTokens: []string{""}},
+		"blank email":   {Decision: cfgwv1.AccessDecisionAllow, Emails: []string{" "}},
+		"blank domain":  {Decision: cfgwv1.AccessDecisionAllow, EmailDomains: []string{"  "}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{rule}})
@@ -113,6 +115,21 @@ func TestAccessEmptySelectorValueIsDroppedAmongValidOnes(t *testing.T) {
 	raw, err := json.Marshal(pols[0].Include)
 	require.NoError(t, err)
 	require.JSONEq(t, `[{"email":{"email":"a@x.io"}}]`, string(raw))
+}
+
+// Padded values are sent trimmed: MinLength allows a blank string through, and the
+// selector it would produce is one Cloudflare rejects.
+func TestAccessSelectorValuesAreEmittedTrimmed(t *testing.T) {
+	pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{{
+		Decision:     cfgwv1.AccessDecisionAllow,
+		Emails:       []string{" a@x.io"},
+		EmailDomains: []string{"example.com "},
+	}}})
+
+	require.Len(t, pols, 1)
+	raw, err := json.Marshal(pols[0].Include)
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"email":{"email":"a@x.io"}},{"email_domain":{"domain":"example.com"}}]`, string(raw))
 }
 
 func TestAccessSelectorlessRuleIsDroppedAmongValidRules(t *testing.T) {

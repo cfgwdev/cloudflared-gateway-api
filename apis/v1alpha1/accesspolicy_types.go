@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 )
@@ -114,9 +116,9 @@ type AccessPolicyList struct {
 // are rejected: an Access application whose policies admit no one is a lockout,
 // not a policy, and reporting it Programmed=True would tell an operator a hostname
 // is protected while nobody can get through it. v1 has no deny-list modelling, so
-// such a spec is invalid rather than silently provisioned. Empty selector values
-// select nobody: the CRD forbids them with MinLength, and a spec that reached the
-// controller without admission must not be accepted either.
+// such a spec is invalid rather than silently provisioned. An empty or
+// whitespace-only selector value selects nobody: MinLength forbids the empty one at
+// admission, and a value that slipped past it must not be accepted either.
 func HasRule(spec AccessPolicySpec) bool {
 	for _, rule := range spec.Rules {
 		if ruleAdmits(rule) {
@@ -145,7 +147,7 @@ func ruleSelectsSomeone(rule AccessRule) bool {
 
 func hasSelectorValue(values []string) bool {
 	for _, value := range values {
-		if value != "" {
+		if strings.TrimSpace(value) != "" {
 			return true
 		}
 	}

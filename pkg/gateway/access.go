@@ -3,6 +3,7 @@ package gateway
 import (
 	"sort"
 	"strconv"
+	"strings"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/cloudflare/cloudflare-go"
@@ -90,37 +91,38 @@ func accessDecision(decision cfgwv1.AccessRuleDecision) string {
 // accessInclude turns a rule's selectors into Access include terms, which are
 // ORed: a request matching any one of them satisfies the rule. A rule with no
 // selector yields no terms, which buildAccessPolicies treats as a rule to drop
-// rather than a policy Cloudflare would reject. An empty value selects nobody and
-// is dropped even when the rule carries other, real ones: the CRD refuses it with
-// MinLength, and sending it would fail the create after the previous policies had
-// already been deleted.
+// rather than a policy Cloudflare would reject. An empty or whitespace-only value
+// selects nobody and is dropped even when the rule carries other, real ones:
+// MinLength refuses the empty one at admission, and sending either would fail the
+// create after the previous policies had already been deleted. A padded value is
+// sent trimmed for the same reason.
 func accessInclude(rule cfgwv1.AccessRule) []interface{} {
 	include := make([]interface{}, 0, len(rule.Emails)+len(rule.EmailDomains)+len(rule.ServiceTokens)+1)
 	for _, email := range rule.Emails {
-		if email == "" {
+		if strings.TrimSpace(email) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupEmail{}
-		selector.Email.Email = email
+		selector.Email.Email = strings.TrimSpace(email)
 		include = append(include, selector)
 	}
 	for _, domain := range rule.EmailDomains {
-		if domain == "" {
+		if strings.TrimSpace(domain) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupEmailDomain{}
-		selector.EmailDomain.Domain = domain
+		selector.EmailDomain.Domain = strings.TrimSpace(domain)
 		include = append(include, selector)
 	}
 	if rule.Everyone != nil && *rule.Everyone {
 		include = append(include, cloudflare.AccessGroupEveryone{})
 	}
 	for _, token := range rule.ServiceTokens {
-		if token == "" {
+		if strings.TrimSpace(token) == "" {
 			continue
 		}
 		selector := cloudflare.AccessGroupServiceToken{}
-		selector.ServiceToken.ID = token
+		selector.ServiceToken.ID = strings.TrimSpace(token)
 		include = append(include, selector)
 	}
 	return include

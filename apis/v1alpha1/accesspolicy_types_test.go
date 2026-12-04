@@ -108,9 +108,12 @@ func TestHasRuleSelectsOnlyOnAdmittingDecisions(t *testing.T) {
 // policies were already deleted.
 func TestHasRuleIgnoresEmptySelectorValues(t *testing.T) {
 	for name, rule := range map[string]AccessRule{
-		"email":         {Decision: AccessDecisionAllow, Emails: []string{""}},
-		"email-domain":  {Decision: AccessDecisionAllow, EmailDomains: []string{""}},
-		"service-token": {Decision: AccessDecisionAllow, ServiceTokens: []string{""}},
+		"email":           {Decision: AccessDecisionAllow, Emails: []string{""}},
+		"email-domain":    {Decision: AccessDecisionAllow, EmailDomains: []string{""}},
+		"service-token":   {Decision: AccessDecisionAllow, ServiceTokens: []string{""}},
+		"blank email":     {Decision: AccessDecisionAllow, Emails: []string{" "}},
+		"blank domain":    {Decision: AccessDecisionAllow, EmailDomains: []string{"\t"}},
+		"blank svc token": {Decision: AccessDecisionAllow, ServiceTokens: []string{"  "}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.False(t, HasRule(AccessPolicySpec{Rules: []AccessRule{rule}}))
