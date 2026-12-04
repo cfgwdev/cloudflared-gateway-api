@@ -216,6 +216,18 @@ func (p *cloudflareProvisioner) accessTagNames(ctx context.Context) (map[string]
 	return names, nil
 }
 
+// ForeignAccessApplicationError reports that an Access application for the
+// hostname already exists and was created by another installation, or by another
+// tool on the same account. Taking it over would change traffic this controller
+// does not own, so the provisioner refuses and the reconciler reports it.
+type ForeignAccessApplicationError struct {
+	Hostname string
+}
+
+func (e *ForeignAccessApplicationError) Error() string {
+	return "access application for " + e.Hostname + " exists and is not owned by this installation"
+}
+
 func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error {
 	if err := p.ensureAccessTags(ctx); err != nil {
 		return err
@@ -228,7 +240,7 @@ func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname st
 	// Another installation or another tool already protects this hostname.
 	// Taking the application over would change someone else's traffic.
 	if existing != nil && !ownedByThisInstall(existing.Tags) {
-		return errors.Errorf("access application for %s exists and is not owned by this installation", hostname)
+		return &ForeignAccessApplicationError{Hostname: hostname}
 	}
 
 	params := buildAccessApp(hostname, spec)

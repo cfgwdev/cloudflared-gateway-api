@@ -848,6 +848,33 @@ func TestPoliciesAnyChangeFansOutToTheOthers(t *testing.T) {
 		"every other policy is re-run, the changed one excluded")
 }
 
+// A hostname another installation already protects is a permanent condition, not a
+// transient failure: the status names it so an operator does not read it as a
+// missing token scope, and the reconcile still fails so it keeps retrying and stays
+// in the log. A previously Programmed policy must stop reporting Programmed.
+func TestReconcileForeignApplicationIsReportedAndRetried(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule())
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(policy))
+
+	reconcilePolicy(t, r, policy)
+	requireCondition(t, getPolicy(t, r, policy).Status.Conditions, "Programmed", metav1.ConditionTrue, AccessReasonProgrammed)
+
+	provisioner.EnsureErr = &ForeignAccessApplicationError{Hostname: "app.example.com"}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name},
+	})
+	require.Error(t, err, "the provisioner call still fails so the policy keeps retrying")
+
+	updated := getPolicy(t, r, policy)
+	accepted := requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonForeignApplication)
+	require.Contains(t, accepted.Message, "another installation")
+	requireCondition(t, updated.Status.Conditions, "Programmed", metav1.ConditionFalse, AccessReasonForeignApplication)
+}
+
 // The Conflicted branch only ever resolves through the ownership-transfer watch,
 // so the requeue is a slow backstop for an event lost while a policy was
 // disappearing. At 30s a partially conflicted policy rewrote its Cloudflare

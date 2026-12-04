@@ -299,6 +299,7 @@ Anything else is a real failure, and the reason says which:
 | `NoServedHostnames` | The route exists but serves no hostname through a Gateway this controller owns — not `Accepted` on it, or its listener does not intersect its hostnames (Task 3). |
 | `InvalidRules` | No rule admits anyone — no selector at all, or only `Deny` rules. See Step 9. |
 | `Conflicted` | Another, older `AccessPolicy` owns the hostname — see Step 8. |
+| `ForeignApplication` | Another installation (or another tool) already protects the hostname with an application tagged for a different cluster. It is never modified or deleted, and the policy keeps retrying with the error in the log. Delete that application, or target a hostname this installation owns. |
 
 No conditions at all, plus an `ensure access application ...` error in the log, is a missing token scope — Prerequisites says which string means which of the two. Nothing was created, so fixing the token and letting the policy reconcile again is enough.
 

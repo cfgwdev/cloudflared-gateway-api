@@ -46,6 +46,10 @@ const (
 	// AccessReasonConflicted means another, older AccessPolicy claims a hostname
 	// this policy also targets; that hostname is left to its owner.
 	AccessReasonConflicted = "Conflicted"
+	// AccessReasonForeignApplication means the Access application of a hostname
+	// was created by another installation or another tool on the same account, so
+	// this controller will not change or delete it.
+	AccessReasonForeignApplication = "ForeignApplication"
 	// AccessReasonProgrammed means every hostname this policy owns was handed to
 	// the provisioner.
 	AccessReasonProgrammed = "Programmed"
@@ -146,6 +150,20 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// conflicted: one conflict must not disable the rest of the policy.
 	for _, hostname := range owned {
 		if err := r.Provisioner.EnsureAccessApp(ctx, hostname, policy.Spec); err != nil {
+			var foreign *ForeignAccessApplicationError
+			if errors.As(err, &foreign) {
+				// Another installation protects this hostname. Nothing will change
+				// on the next attempt, so name it in the status instead of leaving
+				// the object looking like a token-scope problem; the reconcile still
+				// fails so it keeps retrying and the error stays in the log.
+				message := fmt.Sprintf("another installation's Access application owns %s", foreign.Hostname)
+				if statusErr := r.setStatus(ctx, policy,
+					accessCondition(policy, accessConditionAccepted, metav1.ConditionFalse, AccessReasonForeignApplication, message),
+					accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonForeignApplication, message),
+				); statusErr != nil {
+					return ctrl.Result{}, statusErr
+				}
+			}
 			return ctrl.Result{}, errors.Wrapf(err, "ensure access application %s", hostname)
 		}
 	}
