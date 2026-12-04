@@ -448,7 +448,7 @@ kubectl -n demo get accesspolicy echo-other -o jsonpath='{range .status.conditio
 curl -sS -o /dev/null -w '%{http_code}\n' https://echo.0xk3m.dev/
 ```
 
-Expected: `Accepted=False InvalidRules`, `Programmed=False InvalidRules`, and `302` — the application keeps the rules it had, so the hostname never becomes public. An invalid edit fails closed: it reports that nothing is programmed and leaves the previous protection in place, and the message says the application is removed only when the policy is deleted. Restoring an admitting rule reports `Programmed=True` again without touching the application.
+Expected: `Accepted=False InvalidRules`, `Programmed=False InvalidRules`, and `302` — the application keeps the rules it had, so the hostname never becomes public. An invalid edit fails closed: it reports that nothing is programmed and leaves the previous protection in place, and the message says the application is removed only when the policy is deleted. Restoring an admitting rule reports `Programmed=True` again: the application is updated in place with the new rules, so there is no unprotected window, but it is not left untouched.
 
 - [ ] **Step 10: Leave the cluster as you found it**
 

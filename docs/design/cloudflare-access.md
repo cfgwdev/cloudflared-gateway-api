@@ -1,10 +1,13 @@
 # Design: CloudflareAccess CRD
 
-> **Superseded by [`docs/superpowers/plans/2026-12-04-cloudflare-access.md`](../superpowers/plans/2026-12-04-cloudflare-access.md).**
-> This document describes an Ingress-era design that was never shipped as written.
-> The implementation is the `AccessPolicy` CRD in `apis/v1alpha1` and
-> `AccessPolicyReconciler` in `pkg/gateway`; the plan is the current description of
-> it. Kept for history — do not implement against this document. Stale here:
+> **Superseded.** This document describes an Ingress-era design that was never
+> shipped as written. The implementation is the `AccessPolicy` CRD in
+> `apis/v1alpha1` and `AccessPolicyReconciler` in `pkg/gateway`; the operating
+> guide, whose Access section is the current description of the behaviour, is
+> [`2026-12-04-deploy-and-test.md`](../superpowers/plans/2026-12-04-deploy-and-test.md#cloudflare-access-opt-in).
+> The plan executed for this feature
+> (`docs/superpowers/plans/2026-12-04-cloudflare-access.md`) is not part of the
+> tree. Kept for history — do not implement against this document. Stale here:
 >
 > - **The API.** Group `cloudflare-tunnel-ingress-controller.strrl.dev`, kind
 >   `CloudflareAccess`, `spec.policies` (references to reusable Access Policies),
