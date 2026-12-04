@@ -51,11 +51,16 @@ const (
 	AccessReasonProgrammed = "Programmed"
 )
 
-// accessConflictRequeueAfter is the backstop for a Conflicted policy. There is
-// usually no event to wait for; this heals a claim left stranded by a deletion
-// the ownership-transfer watch could not resolve, for example when a policy's
-// targets were already gone by the time it was deleted.
-const accessConflictRequeueAfter = 30 * time.Second
+// accessConflictRequeueAfter is a slow backstop for a Conflicted policy. The
+// transfer itself is event-driven: deleting or editing the owner fans out to every
+// other AccessPolicy through the ownership-transfer watch, which re-runs the
+// conflicted one immediately. Nothing here waits for this timer, so it only heals a
+// claim left stranded by an event the watch could not deliver, for example when a
+// policy's targets were already gone by the time it was deleted. It stays slow so a
+// partially conflicted policy — one that owns some hostnames and lost another —
+// does not re-run its whole tag/app/policy write sequence on a short cycle, each
+// pass opening a brief zero-policy window on the hostnames it does serve.
+const accessConflictRequeueAfter = 10 * time.Minute
 
 // AccessPolicyReconciler turns an AccessPolicy into Cloudflare Access
 // applications for the hostnames its target routes serve.

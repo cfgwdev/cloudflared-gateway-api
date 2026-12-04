@@ -848,6 +848,15 @@ func TestPoliciesAnyChangeFansOutToTheOthers(t *testing.T) {
 		"every other policy is re-run, the changed one excluded")
 }
 
+// The Conflicted branch only ever resolves through the ownership-transfer watch,
+// so the requeue is a slow backstop for an event lost while a policy was
+// disappearing. At 30s a partially conflicted policy rewrote its Cloudflare
+// policies thousands of times a day, each with a brief zero-policy window on the
+// hostnames it legitimately serves.
+func TestAccessConflictRequeueIsOnlyABackstop(t *testing.T) {
+	require.Equal(t, 10*time.Minute, accessConflictRequeueAfter)
+}
+
 // The Conflicted branch requeues after a fixed backstop so a strand left by a
 // deletion the watch could not resolve heals itself.
 func TestReconcileConflictedRequeues(t *testing.T) {
