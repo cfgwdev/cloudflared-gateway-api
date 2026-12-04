@@ -1,4 +1,6 @@
 PROXY_IMAGE ?= ghcr.io/cfgwdev/cfgw-proxy:dev
+CONFORMANCE_GATEWAY_CLASS ?= cfgw
+CONFORMANCE_REPORT ?= conformance-report.yaml
 E2E_CONTROLLER_IMAGE ?= cloudflare-tunnel-ingress-controller:e2e
 ENVTEST_K8S_VERSION ?= 1.37.0
 
@@ -34,6 +36,11 @@ proxy-image:
 .PHONY: e2e-image
 e2e-image:
 	DOCKER_BUILDKIT=1 TARGETARCH=amd64 docker build --build-arg COVER=1 --build-arg RUNTIME_BASE=gcr.io/distroless/base-debian12:debug-nonroot -t $(E2E_CONTROLLER_IMAGE) -f ./image/cloudflare-tunnel-ingress-controller/Dockerfile .
+
+.PHONY: conformance-test
+conformance-test:
+	go test ./test/conformance -timeout 60m -args \
+	  --gateway-class=$(CONFORMANCE_GATEWAY_CLASS) --report-output=$(CONFORMANCE_REPORT)
 
 .PHONY: e2e
 e2e: e2e-image
