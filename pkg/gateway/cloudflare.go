@@ -228,6 +228,54 @@ func (e *ForeignAccessApplicationError) Error() string {
 	return "access application for " + e.Hostname + " exists and is not owned by this installation"
 }
 
+// updateAccessApp replays a create payload as an update of application id. The
+// two Cloudflare structs carry the same fields, and copying a chosen subset is
+// what used to revert every application-level knob — allowed IdPs, cookie
+// attributes, CORS, deny page — to its Cloudflare default on the second
+// reconcile. The mapping is field for field so a knob added to buildAccessApp
+// costs one line here; TestAccessAppUpdateReplaysEveryCreateField fails until it
+// is added, so the omission cannot reach production silently.
+//
+// Policies are deliberately nil. On the update struct they are a *[]string
+// meaning "leave the existing policies alone", and replaceAccessPolicies owns
+// policy lifecycle immediately after this call.
+func updateAccessApp(id string, params cloudflare.CreateAccessApplicationParams) cloudflare.UpdateAccessApplicationParams {
+	return cloudflare.UpdateAccessApplicationParams{
+		ID:                             id,
+		AllowedIdps:                    params.AllowedIdps,
+		AppLauncherVisible:             params.AppLauncherVisible,
+		AUD:                            params.AUD,
+		AutoRedirectToIdentity:         params.AutoRedirectToIdentity,
+		CorsHeaders:                    params.CorsHeaders,
+		CustomDenyMessage:              params.CustomDenyMessage,
+		CustomDenyURL:                  params.CustomDenyURL,
+		CustomNonIdentityDenyURL:       params.CustomNonIdentityDenyURL,
+		Domain:                         params.Domain,
+		DomainType:                     params.DomainType,
+		EnableBindingCookie:            params.EnableBindingCookie,
+		GatewayRules:                   params.GatewayRules,
+		HttpOnlyCookieAttribute:        params.HttpOnlyCookieAttribute,
+		LogoURL:                        params.LogoURL,
+		Name:                           params.Name,
+		PathCookieAttribute:            params.PathCookieAttribute,
+		PrivateAddress:                 params.PrivateAddress,
+		SaasApplication:                params.SaasApplication,
+		SameSiteCookieAttribute:        params.SameSiteCookieAttribute,
+		Destinations:                   params.Destinations,
+		ServiceAuth401Redirect:         params.ServiceAuth401Redirect,
+		SessionDuration:                params.SessionDuration,
+		SkipInterstitial:               params.SkipInterstitial,
+		OptionsPreflightBypass:         params.OptionsPreflightBypass,
+		Type:                           params.Type,
+		AllowAuthenticateViaWarp:       params.AllowAuthenticateViaWarp,
+		CustomPages:                    params.CustomPages,
+		Tags:                           params.Tags,
+		SCIMConfig:                     params.SCIMConfig,
+		TargetContexts:                 params.TargetContexts,
+		AccessAppLauncherCustomization: params.AccessAppLauncherCustomization,
+	}
+}
+
 func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error {
 	// The policies are shaped before anything is written. A raw term that does
 	// not parse must fail the reconcile without touching Cloudflare; creating or
@@ -263,15 +311,7 @@ func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname st
 		p.logger.Info("created access application", "hostname", hostname, "application-id", applicationID)
 	} else {
 		applicationID = existing.ID
-		update := cloudflare.UpdateAccessApplicationParams{
-			ID:              existing.ID,
-			Domain:          params.Domain,
-			Name:            params.Name,
-			Type:            params.Type,
-			SessionDuration: params.SessionDuration,
-			Tags:            params.Tags,
-		}
-		if _, err := p.cfClient.UpdateAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), update); err != nil {
+		if _, err := p.cfClient.UpdateAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), updateAccessApp(existing.ID, params)); err != nil {
 			return errors.Wrapf(err, "update access application %s", hostname)
 		}
 	}
