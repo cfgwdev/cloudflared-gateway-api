@@ -5,10 +5,12 @@ import (
 	"sort"
 	"strings"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	cloudflarecontroller "github.com/cfgwdev/cloudflared-gateway-api/pkg/cloudflare-controller"
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
+	"github.com/pkg/errors"
 )
 
 // TunnelRef identifies a Cloudflare tunnel. Once a tunnel exists the reconciler
@@ -49,6 +51,15 @@ type CloudflareProvisioner interface {
 	// SweepOrphanDNS removes ownership records whose hostname is not in
 	// liveHostnames.
 	SweepOrphanDNS(ctx context.Context, liveHostnames []string) error
+	// EnsureAccessApp creates or updates the self-hosted Access application of
+	// hostname and replaces its policies with the ones spec describes.
+	EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error
+	// DeleteAccessApp removes the Access application of hostname when this
+	// installation owns it.
+	DeleteAccessApp(ctx context.Context, hostname string) error
+	// SweepOrphanAccessApps removes the Access applications this installation
+	// owns whose hostname is not in liveHostnames.
+	SweepOrphanAccessApps(ctx context.Context, liveHostnames []string) error
 }
 
 // NoopProvisioner satisfies CloudflareProvisioner without touching Cloudflare.
@@ -75,6 +86,14 @@ func (NoopProvisioner) EnsureDNS(context.Context, TunnelRef, []string) error { r
 func (NoopProvisioner) DeleteDNS(context.Context, TunnelRef, []string) error { return nil }
 
 func (NoopProvisioner) SweepOrphanDNS(context.Context, []string) error { return nil }
+
+func (NoopProvisioner) EnsureAccessApp(context.Context, string, cfgwv1.AccessPolicySpec) error {
+	return nil
+}
+
+func (NoopProvisioner) DeleteAccessApp(context.Context, string) error { return nil }
+
+func (NoopProvisioner) SweepOrphanAccessApps(context.Context, []string) error { return nil }
 
 // cloudflareProvisioner drives the Cloudflare API. Every call funnels through
 // the helpers of pkg/cloudflare-controller, so the tunnel and DNS semantics stay
@@ -155,6 +174,155 @@ func (p *cloudflareProvisioner) SweepOrphanDNS(ctx context.Context, liveHostname
 	}
 	p.logger.Info("sweeping orphaned DNS records", "hostnames", orphans)
 	return cloudflarecontroller.DeleteManagedRecords(ctx, p.logger, p.cfClient, orphans)
+}
+
+func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error {
+	existing, err := p.findAccessApp(ctx, hostname)
+	if err != nil {
+		return err
+	}
+	// Another installation or another tool already protects this hostname.
+	// Taking the application over would change someone else's traffic.
+	if existing != nil && !ownedByThisInstall(existing.Tags) {
+		return errors.Errorf("access application for %s exists and is not owned by this installation", hostname)
+	}
+
+	params := buildAccessApp(hostname, spec)
+	applicationID := ""
+	if existing == nil {
+		created, err := p.cfClient.CreateAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), params)
+		if err != nil {
+			return errors.Wrapf(err, "create access application %s", hostname)
+		}
+		applicationID = created.ID
+		p.logger.Info("created access application", "hostname", hostname, "application-id", applicationID)
+	} else {
+		applicationID = existing.ID
+		update := cloudflare.UpdateAccessApplicationParams{
+			ID:              existing.ID,
+			Domain:          params.Domain,
+			Name:            params.Name,
+			Type:            params.Type,
+			SessionDuration: params.SessionDuration,
+			Tags:            params.Tags,
+		}
+		if _, err := p.cfClient.UpdateAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), update); err != nil {
+			return errors.Wrapf(err, "update access application %s", hostname)
+		}
+	}
+
+	return p.replaceAccessPolicies(ctx, applicationID, buildAccessPolicies(spec))
+}
+
+func (p *cloudflareProvisioner) DeleteAccessApp(ctx context.Context, hostname string) error {
+	app, err := p.findAccessApp(ctx, hostname)
+	if err != nil {
+		return err
+	}
+	// An application this installation does not own may belong to another
+	// cluster on the same account, which would legitimately use the hostname.
+	if app == nil || !ownedByThisInstall(app.Tags) {
+		return nil
+	}
+
+	if err := p.cfClient.DeleteAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), app.ID); err != nil {
+		return errors.Wrapf(err, "delete access application %s", hostname)
+	}
+	p.logger.Info("deleted access application", "hostname", hostname, "application-id", app.ID)
+	return nil
+}
+
+func (p *cloudflareProvisioner) SweepOrphanAccessApps(ctx context.Context, liveHostnames []string) error {
+	apps, err := p.listAccessApps(ctx)
+	if err != nil {
+		return err
+	}
+
+	refs := make([]accessAppRef, 0, len(apps))
+	domains := make(map[string]string, len(apps))
+	for _, app := range apps {
+		refs = append(refs, accessAppRef{ID: app.ID, Domain: app.Domain, Tags: app.Tags})
+		domains[app.ID] = app.Domain
+	}
+
+	for _, applicationID := range orphanAccessApps(refs, liveHostnames) {
+		if err := p.cfClient.DeleteAccessApplication(ctx, cloudflare.AccountIdentifier(p.accountID), applicationID); err != nil {
+			return errors.Wrapf(err, "delete orphaned access application %s", applicationID)
+		}
+		p.logger.Info("deleted orphaned access application", "hostname", domains[applicationID], "application-id", applicationID)
+	}
+	return nil
+}
+
+// accessAppPageSize is how many Access applications one list page returns. The
+// account is shared, so the sweep pages through every application.
+const accessAppPageSize = 50
+
+// listAccessApps returns every Access application in the account. The list
+// endpoint takes no domain filter, so callers match client-side.
+func (p *cloudflareProvisioner) listAccessApps(ctx context.Context) ([]cloudflare.AccessApplication, error) {
+	rc := cloudflare.AccountIdentifier(p.accountID)
+
+	var apps []cloudflare.AccessApplication
+	for page := 1; ; page++ {
+		batch, info, err := p.cfClient.ListAccessApplications(ctx, rc, cloudflare.ListAccessApplicationsParams{
+			ResultInfo: cloudflare.ResultInfo{Page: page, PerPage: accessAppPageSize},
+		})
+		if err != nil {
+			return nil, errors.Wrap(err, "list access applications")
+		}
+		apps = append(apps, batch...)
+		if len(batch) == 0 || len(apps) >= info.Total {
+			return apps, nil
+		}
+	}
+}
+
+// findAccessApp returns the application whose domain is hostname, or nil.
+func (p *cloudflareProvisioner) findAccessApp(ctx context.Context, hostname string) (*cloudflare.AccessApplication, error) {
+	apps, err := p.listAccessApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range apps {
+		if apps[i].Domain == hostname {
+			return &apps[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// replaceAccessPolicies deletes the application's policies before creating the
+// new ones. An application with no policy admits no one, so an interruption
+// leaves the hostname closed rather than open. Policies are not diffed: the
+// spec is the whole truth. A reusable policy is shared with other applications
+// and is left attached instead of being deleted.
+func (p *cloudflareProvisioner) replaceAccessPolicies(ctx context.Context, applicationID string, policies []cloudflare.CreateAccessPolicyParams) error {
+	rc := cloudflare.AccountIdentifier(p.accountID)
+
+	current, _, err := p.cfClient.ListAccessPolicies(ctx, rc, cloudflare.ListAccessPoliciesParams{ApplicationID: applicationID})
+	if err != nil {
+		return errors.Wrapf(err, "list access policies of %s", applicationID)
+	}
+	for _, policy := range current {
+		if policy.Reusable != nil && *policy.Reusable {
+			continue
+		}
+		if err := p.cfClient.DeleteAccessPolicy(ctx, rc, cloudflare.DeleteAccessPolicyParams{
+			ApplicationID: applicationID,
+			PolicyID:      policy.ID,
+		}); err != nil {
+			return errors.Wrapf(err, "delete access policy %s", policy.ID)
+		}
+	}
+
+	for _, params := range policies {
+		params.ApplicationID = applicationID
+		if _, err := p.cfClient.CreateAccessPolicy(ctx, rc, params); err != nil {
+			return errors.Wrapf(err, "create access policy %q", params.Name)
+		}
+	}
+	return nil
 }
 
 // client builds the tunnel-scoped client every tunnel operation needs.
