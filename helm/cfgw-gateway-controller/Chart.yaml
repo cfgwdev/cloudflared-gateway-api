@@ -1,6 +1,6 @@
 apiVersion: v2
 name: cfgw-gateway-controller
-description: Gateway API controller for Cloudflare Tunnel; this release is the foundation and does not serve traffic yet
+description: Gateway API controller that exposes Kubernetes Services through Cloudflare Tunnel
 
 # A chart can be either an 'application' or a 'library' chart.
 #
