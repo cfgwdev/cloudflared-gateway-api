@@ -357,6 +357,29 @@ func TestReconcileDeletionCoversDeclaredHostnamesOfUnacceptedRoute(t *testing.T)
 	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls)
 }
 
+// A route that declares nothing inherits its listener's hostname, so teardown
+// must clear that name too — even when the route no longer reports Accepted. The
+// sweep's live set and teardown's candidate set are the same set, so a hostname
+// the reconciler provisioned can never be left behind by one side while the other
+// still protects it.
+func TestReconcileDeletionCoversInheritedListenerHostname(t *testing.T) {
+	deletedAt := metav1.Now()
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", nil, gw)
+	route.Status.Parents = nil
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.DeletionTimestamp = &deletedAt
+		p.Finalizers = []string{Finalizer}
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, policy)
+
+	reconcilePolicy(t, r, policy)
+
+	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls)
+}
+
 // A failed teardown keeps the finalizer so Kubernetes does not collect the
 // policy while its Access application still exists.
 func TestReconcileDeletionKeepsFinalizerWhenTeardownFails(t *testing.T) {

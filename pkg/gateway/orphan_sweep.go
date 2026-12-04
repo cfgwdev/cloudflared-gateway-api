@@ -101,12 +101,13 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 }
 
 // liveAccessHostnames returns every hostname a live AccessPolicy may still
-// protect. The hostnames come from the target routes' spec, never from their
-// status or the listener intersection: a status write that has not landed yet
-// must never make a live protection look orphaned, which would open an
-// unauthenticated window. A hostname held by a route nothing serves only keeps
-// a harmless app alive. Terminating and invalid policies are excluded because
-// the reconciler already tore down what they protected.
+// protect. The set is exactly the one teardown clears, taken from
+// accessPolicyHostnames — declared hostnames plus the hostnames the targets
+// serve through a listener this controller serves, with no route-status gate, so
+// a status write that has not landed yet cannot make a live protection look
+// orphaned and open an unauthenticated window. A hostname nothing serves only
+// keeps a harmless application alive. Terminating policies are excluded because
+// the reconciler is already tearing their applications down.
 func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[string], error) {
 	policies := &cfgwv1.AccessPolicyList{}
 	if err := s.List(ctx, policies); err != nil {
@@ -119,15 +120,11 @@ func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[strin
 		if !policy.DeletionTimestamp.IsZero() || !cfgwv1.HasRule(policy.Spec) {
 			continue
 		}
-		routes, err := resolvableRoutes(ctx, s.Client, policy)
+		candidates, err := accessPolicyHostnames(ctx, s.Client, policy)
 		if err != nil {
 			return nil, err
 		}
-		for _, route := range routes {
-			for _, hostname := range route.Spec.Hostnames {
-				hostnames.Insert(string(hostname))
-			}
-		}
+		hostnames.Insert(sets.List(candidates)...)
 	}
 	return hostnames, nil
 }

@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -249,29 +250,50 @@ func policyServedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.
 	return sortedUnique(hostnames), true, nil
 }
 
-// deletionHostnames is the union of the served hostnames and the declared
-// hostnames of the targets this policy's targetRefs resolve, sorted. A
-// non-NotFound read error is returned so teardown fails rather than releasing the
-// finalizer with nothing deleted; a ref naming no route is a legitimate gap and
-// simply contributes nothing.
+// deletionHostnames is what teardown clears: the hostnames this policy may have
+// provisioned. It is the same set the orphan sweep treats as live, so the two can
+// never drift and leave a hostname the reconciler provisioned outside the set the
+// sweep protects. A non-NotFound read error is returned so teardown fails rather
+// than releasing the finalizer with nothing deleted; a ref naming no route is a
+// legitimate gap and simply contributes nothing.
 func deletionHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]string, error) {
+	hostnames, err := accessPolicyHostnames(ctx, c, policy)
+	if err != nil {
+		return nil, err
+	}
+	return sets.List(hostnames), nil
+}
+
+// accessPolicyHostnames is every hostname a policy may have caused an Access
+// application for: the declared hostnames of its resolvable targets, plus the
+// hostnames those routes serve through a listener this controller serves.
+//
+// The served half is computed without the route-status gate on purpose. Status is
+// written after the application exists, and IntersectingHostnames can narrow a
+// route hostname down to the listener's — a route that declares "*.example.com"
+// on a listener for "app.example.com" is provisioned for "app.example.com",
+// which is not a declared hostname at all. Gating on status would shrink this set
+// on a flap, which leaks an application on teardown and, worse, lets the sweep
+// delete a live protection. Both callers take this one set, so everything the
+// reconciler provisions is covered.
+func accessPolicyHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) (sets.Set[string], error) {
 	routes, err := resolvableRoutes(ctx, c, policy)
 	if err != nil {
 		return nil, err
 	}
 
-	var hostnames []string
+	hostnames := sets.New[string]()
 	for _, route := range routes {
 		for _, hostname := range route.Spec.Hostnames {
-			hostnames = append(hostnames, string(hostname))
+			hostnames.Insert(string(hostname))
 		}
-		served, err := RouteServedHostnames(ctx, c, route)
+		served, err := routeServedHostnames(ctx, c, route, false)
 		if err != nil {
 			return nil, err
 		}
-		hostnames = append(hostnames, served...)
+		hostnames.Insert(served...)
 	}
-	return sortedUnique(hostnames), nil
+	return hostnames, nil
 }
 
 // resolvableRoutes returns the HTTPRoutes the policy's targetRefs resolve in its
@@ -441,6 +463,14 @@ func (c claimant) precedes(policy *cfgwv1.AccessPolicy) bool {
 // what routeAcceptedOn decides; a parentRef whose Gateway does not exist is
 // skipped.
 func RouteServedHostnames(ctx context.Context, c client.Client, route *gatewayv1.HTTPRoute) ([]string, error) {
+	return routeServedHostnames(ctx, c, route, true)
+}
+
+// routeServedHostnames is RouteServedHostnames with the status gate optional. The
+// orphan sweep and teardown ask for the ungated set: they need every hostname the
+// reconciler could have provisioned, including one whose status write has not
+// landed or has been flipped away.
+func routeServedHostnames(ctx context.Context, c client.Client, route *gatewayv1.HTTPRoute, requireAccepted bool) ([]string, error) {
 	routeNs, err := readNamespace(ctx, c, route.Namespace)
 	if err != nil {
 		return nil, err
@@ -449,7 +479,7 @@ func RouteServedHostnames(ctx context.Context, c client.Client, route *gatewayv1
 	var hostnames []string
 	for i := range route.Spec.ParentRefs {
 		ref := &route.Spec.ParentRefs[i]
-		if !parentRefIsGateway(ref) || !routeAcceptedOn(route, ref) {
+		if !parentRefIsGateway(ref) || (requireAccepted && !routeAcceptedOn(route, ref)) {
 			continue
 		}
 
