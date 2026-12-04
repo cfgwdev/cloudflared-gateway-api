@@ -8,6 +8,7 @@ import (
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,6 +82,30 @@ func accessReconciler(t *testing.T, provisioner CloudflareProvisioner, objs ...c
 		WithObjects(objs...).
 		Build()
 	return &AccessPolicyReconciler{Client: c, Provisioner: provisioner}
+}
+
+// failingReader returns a read error from a chosen method, so the reconcilers can
+// be driven through the paths where a read fails rather than returns NotFound.
+type failingReader struct {
+	client.Client
+	GetError  error
+	ListError error
+}
+
+func (f *failingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if f.GetError != nil {
+		if _, isRoute := obj.(*gatewayv1.HTTPRoute); isRoute {
+			return f.GetError
+		}
+	}
+	return f.Client.Get(ctx, key, obj, opts...)
+}
+
+func (f *failingReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if f.ListError != nil {
+		return f.ListError
+	}
+	return f.Client.List(ctx, list, opts...)
 }
 
 func accessPolicy(namespace, name string, refs []string, rules []cfgwv1.AccessRule, opts ...func(*cfgwv1.AccessPolicy)) *cfgwv1.AccessPolicy {
@@ -304,12 +329,11 @@ func TestReconcileDeletionTearsDownAndReleases(t *testing.T) {
 
 	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls)
 
+	// The fake client removes the object once the finalizer is released, so a
+	// NotFound is the success signal here; any other error is a real failure.
 	updated := &cfgwv1.AccessPolicy{}
 	err := r.Get(context.Background(), client.ObjectKeyFromObject(policy), updated)
-	if err == nil {
-		require.False(t, controllerutil.ContainsFinalizer(updated, Finalizer), "the finalizer must be released")
-	}
-	require.True(t, err != nil || !controllerutil.ContainsFinalizer(updated, Finalizer))
+	require.True(t, apierrors.IsNotFound(err), "the policy must be gone after release, got err=%v", err)
 }
 
 // Teardown computes the declared hostname of the target even when the route no
@@ -471,4 +495,263 @@ func TestRouteServedHostnamesSkipsMissingGateway(t *testing.T) {
 	hostnames, err := RouteServedHostnames(context.Background(), r.Client, route)
 	require.NoError(t, err)
 	require.Empty(t, hostnames)
+}
+
+// Deleting a policy that lost the claim must not delete the owner's Access
+// application: teardown is scoped to the hostnames this policy actually owns.
+func TestReconcileDeletingConflictedPolicyDoesNotDeleteOwnerApp(t *testing.T) {
+	deletedAt := metav1.Now()
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+
+	older := accessPolicy("apps", "older", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+	})
+	// The newer policy is being deleted; it was the conflicted one, so its app
+	// for app.example.com belongs to "older".
+	newer := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+		p.DeletionTimestamp = &deletedAt
+		p.Finalizers = []string{Finalizer}
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(older), newer)
+
+	reconcilePolicy(t, r, newer)
+
+	require.Empty(t, provisioner.DeleteCalls, "a conflicted policy must not delete the owner's app")
+}
+
+// Deleting the owner does delete its own app; the survivor then becomes the sole
+// claimant and takes over on the next event (see the fan-out watch).
+func TestReconcileDeletingOwnerDeletesItsApp(t *testing.T) {
+	deletedAt := metav1.Now()
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+
+	older := accessPolicy("apps", "older", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+		p.DeletionTimestamp = &deletedAt
+		p.Finalizers = []string{Finalizer}
+	})
+	newer := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, newer, older)
+
+	reconcilePolicy(t, r, older)
+	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls,
+		"the owner deletes its own app on deletion")
+
+	// With the owner going away, the survivor is the only claimant and provisions.
+	provisioner2 := &recordingProvisioner{}
+	r2 := accessReconciler(t, provisioner2, gw, route, claimedPolicy(newer))
+	reconcilePolicy(t, r2, newer)
+	require.Equal(t, []string{"app.example.com"}, provisioner2.ensuredHostnames(),
+		"the survivor takes over once the owner is gone")
+}
+
+// A second targetRef naming no route must not remove the policy from the
+// claimant set: the hostnames its resolvable targets serve are still owned by it,
+// so a newer policy cannot provision over a live app.
+func TestReconcileClaimantSurvivesOneMissingTarget(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+
+	// The older policy resolves "web" but is missing "gone". Its claim on
+	// app.example.com must hold.
+	older := accessPolicy("apps", "older", []string{"web", "gone"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+	})
+	newer := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(older), claimedPolicy(newer))
+
+	reconcilePolicy(t, r, newer)
+
+	require.Empty(t, provisioner.EnsureCalls,
+		"the newer policy must not provision over the older policy's live app")
+	updated := getPolicy(t, r, newer)
+	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonConflicted)
+}
+
+// Editing a valid policy down to selector-less rules deletes the app it had
+// provisioned, keeps the finalizer, and reports InvalidRules. Leaving the old
+// permissive app live would silently keep admitting the previous audience.
+func TestReconcileRuleEditToSelectorlessTearsDown(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule())
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, policy)
+
+	reconcilePolicy(t, r, policy)
+	reconcilePolicy(t, r, policy)
+	require.Equal(t, []string{"app.example.com"}, provisioner.ensuredHostnames())
+
+	// Edit the rules so no rule selects anyone.
+	live := getPolicy(t, r, policy)
+	live.Spec.Rules = []cfgwv1.AccessRule{{Decision: cfgwv1.AccessDecisionAllow}}
+	require.NoError(t, r.Update(context.Background(), live))
+
+	reconcilePolicy(t, r, policy)
+
+	require.Equal(t, []string{"app.example.com"}, provisioner.DeleteCalls,
+		"the previously provisioned app must be torn down")
+	updated := getPolicy(t, r, policy)
+	require.True(t, controllerutil.ContainsFinalizer(updated, Finalizer), "InvalidRules must not release the finalizer")
+	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonInvalidRules)
+	requireCondition(t, updated.Status.Conditions, "Programmed", metav1.ConditionFalse, AccessReasonInvalidRules)
+}
+
+// A target-read error during teardown must keep the finalizer and fail the
+// reconcile: releasing it with zero deletions would orphan the live app.
+func TestReconcileDeletionKeepsFinalizerOnReadError(t *testing.T) {
+	deletedAt := metav1.Now()
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.DeletionTimestamp = &deletedAt
+		p.Finalizers = []string{Finalizer}
+	})
+
+	base := accessReconciler(t, &recordingProvisioner{}, gw, route, policy)
+	r := &AccessPolicyReconciler{
+		Client:      &failingReader{Client: base.Client, GetError: errors.New("api unavailable")},
+		Provisioner: base.Provisioner,
+	}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name},
+	})
+	require.Error(t, err)
+
+	updated := getPolicy(t, base, policy)
+	require.True(t, controllerutil.ContainsFinalizer(updated, Finalizer))
+	require.Empty(t, base.Provisioner.(*recordingProvisioner).DeleteCalls)
+}
+
+// The namespace tie-break must compare namespace then name explicitly. Joining
+// with "/" would put "a-x" before "a" ("-" < "/"), inverting the order: here
+// namespace "a" precedes "a-x", so policy a/z is the claimant.
+func TestReconcileNamespaceTieBreakIsNotJoined(t *testing.T) {
+	// One Gateway listener serves every namespace, so the two routes in "a" and
+	// "a-x" both serve app.example.com and genuinely compete for the hostname.
+	gw := servingGateway("a", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	gw.Spec.Listeners[0].AllowedRoutes = &gatewayv1.AllowedRoutes{
+		Namespaces: &gatewayv1.RouteNamespaces{From: ptr.To(gatewayv1.NamespacesFromAll)},
+	}
+	shorterRoute := attachedRoute("a", "web", []string{"app.example.com"}, gw)
+	prefixRoute := attachedRoute("a-x", "web", []string{"app.example.com"}, gw)
+	// The cross-namespace route reaches the Gateway in "a" only through an
+	// explicit namespace on its parentRef; otherwise the ref names "a-x/edge".
+	prefixRoute.Spec.ParentRefs[0].Namespace = ptr.To(gatewayv1.Namespace("a"))
+	prefixRoute.Status.Parents[0].ParentRef = prefixRoute.Spec.ParentRefs[0]
+
+	created := metav1.NewTime(time.Now())
+	prefix := accessPolicy("a-x", "y", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = created
+	})
+	shorter := accessPolicy("a", "z", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = created
+	})
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, shorterRoute, prefixRoute, claimedPolicy(prefix), claimedPolicy(shorter))
+
+	reconcilePolicy(t, r, prefix)
+	require.Empty(t, provisioner.EnsureCalls, "'a-x/y' must lose to 'a/z'")
+
+	updated := getPolicy(t, r, prefix)
+	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionFalse, AccessReasonConflicted)
+
+	reconcilePolicy(t, r, shorter)
+	require.Equal(t, []string{"app.example.com"}, provisioner.ensuredHostnames())
+}
+
+// A wildcard served hostname must reach the provisioner verbatim. Nothing may
+// expand "*.example.com" into concrete names on the way.
+func TestReconcileProvisionsWildcardVerbatim(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("*.example.com")))
+	route := attachedRoute("apps", "web", []string{"*.example.com"}, gw)
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule())
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(policy))
+
+	reconcilePolicy(t, r, policy)
+
+	require.Equal(t, []string{"*.example.com"}, provisioner.ensuredHostnames())
+}
+
+// A route that is not Accepted serves nothing here, so through the full
+// Reconcile it must report Accepted=True / Programmed=False / NoServedHostnames.
+func TestReconcileUnacceptedRouteIsNotServed(t *testing.T) {
+	gw := servingGateway("apps", "edge", nil)
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+	route.Status.Parents[0].Conditions[0].Status = metav1.ConditionFalse
+	policy := accessPolicy("apps", "protect", []string{"web"}, allowRule())
+
+	provisioner := &recordingProvisioner{}
+	r := accessReconciler(t, provisioner, gw, route, claimedPolicy(policy))
+
+	reconcilePolicy(t, r, policy)
+
+	require.Empty(t, provisioner.EnsureCalls)
+	updated := getPolicy(t, r, policy)
+	requireCondition(t, updated.Status.Conditions, "Accepted", metav1.ConditionTrue, AccessReasonProgrammed)
+	requireCondition(t, updated.Status.Conditions, "Programmed", metav1.ConditionFalse, AccessReasonNoServedHostnames)
+}
+
+// The ownership-transfer watch fans out to every other AccessPolicy, so a
+// deletion of the owner re-runs the policies that were Conflicted on its
+// hostnames. It must not try to resolve the changing object's hostnames.
+func TestPoliciesAnyChangeFansOutToTheOthers(t *testing.T) {
+	changed := accessPolicy("apps", "older", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+	})
+	other := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+	})
+	elsewhere := accessPolicy("other", "unrelated", nil, allowRule())
+
+	r := accessReconciler(t, NoopProvisioner{}, changed, other, elsewhere)
+
+	requests := r.policiesForTransfer(context.Background(), changed)
+
+	keys := make([]string, 0, len(requests))
+	for _, request := range requests {
+		keys = append(keys, request.NamespacedName.String())
+	}
+	require.ElementsMatch(t, []string{"apps/newer", "other/unrelated"}, keys,
+		"every other policy is re-run, the changed one excluded")
+}
+
+// The Conflicted branch requeues after a fixed backstop so a strand left by a
+// deletion the watch could not resolve heals itself.
+func TestReconcileConflictedRequeues(t *testing.T) {
+	gw := servingGateway("apps", "edge", ptr.To(gatewayv1.Hostname("app.example.com")))
+	route := attachedRoute("apps", "web", []string{"app.example.com"}, gw)
+
+	older := accessPolicy("apps", "older", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Second))
+	})
+	newer := accessPolicy("apps", "newer", []string{"web"}, allowRule(), func(p *cfgwv1.AccessPolicy) {
+		p.CreationTimestamp = metav1.Now()
+	})
+
+	r := accessReconciler(t, &recordingProvisioner{}, gw, route, claimedPolicy(older), claimedPolicy(newer))
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: newer.Namespace, Name: newer.Name},
+	})
+	require.NoError(t, err)
+	require.Equal(t, accessConflictRequeueAfter, result.RequeueAfter)
 }

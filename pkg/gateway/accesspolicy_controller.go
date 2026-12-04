@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/pkg/errors"
@@ -40,6 +41,12 @@ const (
 	// the provisioner.
 	AccessReasonProgrammed = "Programmed"
 )
+
+// accessConflictRequeueAfter is the backstop for a Conflicted policy. There is
+// usually no event to wait for; this heals a claim left stranded by a deletion
+// the ownership-transfer watch could not resolve, for example when a policy's
+// targets were already gone by the time it was deleted.
+const accessConflictRequeueAfter = 30 * time.Second
 
 // AccessPolicyReconciler turns an AccessPolicy into Cloudflare Access
 // applications for the hostnames its target routes serve.
@@ -77,6 +84,15 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if !cfgwv1.HasRule(policy.Spec) {
+		// A valid policy that is edited down to selector-less rules must not
+		// leave the previous permissive application live: tear down what this
+		// policy owned, but keep the finalizer so a later valid edit reprovisions
+		// without a gap. This is teardown, not provisioning.
+		if controllerutil.ContainsFinalizer(policy, Finalizer) {
+			if err := r.teardown(ctx, policy); err != nil {
+				return ctrl.Result{}, errors.Wrap(err, "teardown invalid access policy")
+			}
+		}
 		return ctrl.Result{}, r.setStatus(ctx, policy,
 			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonInvalidRules,
 				"no rule selects anyone; an Access application with no policy admits no one"),
@@ -126,13 +142,17 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Whatever was provisioned, a conflict rejects the whole policy, so the
-	// status is Conflicted and never Programmed.
+	// status is Conflicted and never Programmed. The requeue is a backstop for a
+	// transfer the ownership watch could not deliver.
 	if len(conflicted) > 0 {
 		message := fmt.Sprintf("hostnames already claimed by another AccessPolicy: %s", strings.Join(sortedUnique(conflicted), ", "))
-		return ctrl.Result{}, r.setStatus(ctx, policy,
+		if err := r.setStatus(ctx, policy,
 			accessCondition(policy, string(gatewayv1.RouteConditionAccepted), metav1.ConditionFalse, AccessReasonConflicted, message),
 			accessCondition(policy, "Programmed", metav1.ConditionFalse, AccessReasonConflicted, message),
-		)
+		); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: accessConflictRequeueAfter}, nil
 	}
 
 	logger.V(1).Info("access policy programmed", "namespace", policy.Namespace, "name", policy.Name, "hostnames", owned)
@@ -142,13 +162,29 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	)
 }
 
-// teardown removes every Access application policy may have caused. The set is
-// the union of the hostnames its targets currently serve and the hostnames they
-// declare, because a route whose status has gone is still one this policy may
-// have provisioned. DeleteAccessApp only removes applications this installation
-// tagged, so an over-broad list is safe.
+// teardown removes the Access applications this policy owns and may have
+// provisioned. The candidate set is the union of the hostnames its targets
+// currently serve and the hostnames they declare, because a route whose status
+// has gone is still one this policy may have provisioned. Teardown is
+// policy-scoped: a candidate hostname another live AccessPolicy precedes this one
+// on is skipped, so deleting a Conflicted policy never deletes its owner's app.
 func (r *AccessPolicyReconciler) teardown(ctx context.Context, policy *cfgwv1.AccessPolicy) error {
-	for _, hostname := range deletionHostnames(ctx, r.Client, policy) {
+	candidates, err := deletionHostnames(ctx, r.Client, policy)
+	if err != nil {
+		// A failed read is not proof there is nothing to delete; releasing the
+		// finalizer here would orphan the live app.
+		return err
+	}
+
+	claimants, err := claimantIndex(ctx, r.Client)
+	if err != nil {
+		return err
+	}
+
+	for _, hostname := range candidates {
+		if owner, claimed := claimants[hostname]; claimed && owner.precedes(policy) {
+			continue
+		}
 		if err := r.Provisioner.DeleteAccessApp(ctx, hostname); err != nil {
 			return errors.Wrapf(err, "delete access application %s", hostname)
 		}
@@ -186,12 +222,17 @@ func accessCondition(policy *cfgwv1.AccessPolicy, conditionType string, status m
 }
 
 // policyServedHostnames resolves the policy's targets and returns the sorted
-// union of the hostnames they serve. found is false when a targetRef names no
-// HTTPRoute in the policy's namespace.
+// union of the hostnames they serve. found is false when none of the targetRefs
+// resolves to an HTTPRoute, which is the TargetNotFound status path. A partial
+// resolution is not a failure: the refs that do resolve still describe what this
+// policy serves, so a single missing ref cannot drop it from the claimant set.
 func policyServedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]string, bool, error) {
-	routes, found, err := targetRoutes(ctx, c, policy)
-	if err != nil || !found {
-		return nil, found, err
+	routes, err := resolvableRoutes(ctx, c, policy)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(routes) == 0 {
+		return nil, false, nil
 	}
 
 	var hostnames []string
@@ -206,12 +247,14 @@ func policyServedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.
 }
 
 // deletionHostnames is the union of the served hostnames and the declared
-// hostnames of the targets, sorted.
-func deletionHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) []string {
-	routes, _, err := targetRoutes(ctx, c, policy)
+// hostnames of the targets this policy's targetRefs resolve, sorted. A
+// non-NotFound read error is returned so teardown fails rather than releasing the
+// finalizer with nothing deleted; a ref naming no route is a legitimate gap and
+// simply contributes nothing.
+func deletionHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]string, error) {
+	routes, err := resolvableRoutes(ctx, c, policy)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(1).Info("unable to resolve the targets while tearing down", "accesspolicy", policy.Name, "error", err)
-		return nil
+		return nil, err
 	}
 
 	var hostnames []string
@@ -221,48 +264,49 @@ func deletionHostnames(ctx context.Context, c client.Client, policy *cfgwv1.Acce
 		}
 		served, err := RouteServedHostnames(ctx, c, route)
 		if err != nil {
-			ctrl.LoggerFrom(ctx).V(1).Info("unable to recompute the served hostnames while tearing down", "accesspolicy", policy.Name, "error", err)
-			continue
+			return nil, err
 		}
 		hostnames = append(hostnames, served...)
 	}
-	return sortedUnique(hostnames)
+	return sortedUnique(hostnames), nil
 }
 
-// targetRoutes reads the HTTPRoutes the policy's targetRefs name, in the policy's
-// own namespace. A ref of another kind, or one naming no route, makes found
-// false: v1 targets HTTPRoute only and guessing would protect the wrong object.
-func targetRoutes(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]*gatewayv1.HTTPRoute, bool, error) {
+// resolvableRoutes returns the HTTPRoutes the policy's targetRefs resolve in its
+// own namespace. A ref of another kind or one naming no route contributes
+// nothing: v1 targets HTTPRoute only, and guessing would touch the wrong object.
+// A non-NotFound read error is returned so the caller does not build a false
+// ownership map from a partial read.
+func resolvableRoutes(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) ([]*gatewayv1.HTTPRoute, error) {
 	routes := make([]*gatewayv1.HTTPRoute, 0, len(policy.Spec.TargetRefs))
 	for _, ref := range policy.Spec.TargetRefs {
 		if string(ref.Kind) != "HTTPRoute" || string(ref.Group) != gatewayv1.GroupVersion.Group {
-			return nil, false, nil
+			continue
 		}
 		route := &gatewayv1.HTTPRoute{}
 		err := c.Get(ctx, types.NamespacedName{Namespace: policy.Namespace, Name: string(ref.Name)}, route)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, false, nil
+				continue
 			}
-			return nil, false, errors.Wrapf(err, "get HTTPRoute %q", ref.Name)
+			return nil, errors.Wrapf(err, "get HTTPRoute %q", ref.Name)
 		}
 		routes = append(routes, route)
 	}
-	return routes, true, nil
+	return routes, nil
 }
 
 // claimedHostnames splits hostnames into the ones policy owns and the ones an
 // older AccessPolicy claims. Ownership is decided from the live policies, not
 // Cloudflare, so it is deterministic and holds while Cloudflare is unreachable.
 func claimedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy, hostnames []string) ([]string, []string, error) {
-	claimants, err := claimantIndex(ctx, c, policy)
+	claimants, err := claimantIndex(ctx, c)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	var owned, conflicted []string
 	for _, hostname := range hostnames {
-		if owner, ok := claimants[hostname]; ok && owner != policyKey(policy) {
+		if owner, ok := claimants[hostname]; ok && owner.key != policyKey(policy) && owner.precedes(policy) {
 			conflicted = append(conflicted, hostname)
 			continue
 		}
@@ -273,8 +317,10 @@ func claimedHostnames(ctx context.Context, c client.Client, policy *cfgwv1.Acces
 
 // claimantIndex maps each hostname to the earliest live AccessPolicy claiming it,
 // ordered by creationTimestamp, then namespace, then name. Wildcards are compared
-// as literal strings.
-func claimantIndex(ctx context.Context, c client.Client, policy *cfgwv1.AccessPolicy) (map[string]types.NamespacedName, error) {
+// as literal strings. A policy whose targets only partly resolve still claims the
+// hostnames its resolvable targets serve; a read error fails the whole map rather
+// than producing a false owner.
+func claimantIndex(ctx context.Context, c client.Client) (map[string]claimant, error) {
 	policies := &cfgwv1.AccessPolicyList{}
 	if err := c.List(ctx, policies); err != nil {
 		return nil, errors.Wrap(err, "list AccessPolicies")
@@ -294,7 +340,7 @@ func claimantIndex(ctx context.Context, c client.Client, policy *cfgwv1.AccessPo
 		return claimantBefore(live[i], live[j])
 	})
 
-	index := make(map[string]types.NamespacedName)
+	index := make(map[string]claimant)
 	for _, candidate := range live {
 		if !cfgwv1.HasRule(candidate.Spec) {
 			continue
@@ -307,25 +353,48 @@ func claimantIndex(ctx context.Context, c client.Client, policy *cfgwv1.AccessPo
 			continue
 		}
 		for _, hostname := range served {
-			if _, taken := index[hostname]; !taken {
-				index[hostname] = policyKey(candidate)
+			if _, taken := index[hostname]; taken {
+				continue
 			}
+			index[hostname] = claimant{key: policyKey(candidate), created: candidate.CreationTimestamp}
 		}
 	}
 	return index, nil
+}
+
+// claimant is the policy at the head of a hostname's ownership order.
+type claimant struct {
+	key     types.NamespacedName
+	created metav1.Time
 }
 
 func policyKey(policy *cfgwv1.AccessPolicy) types.NamespacedName {
 	return types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
 }
 
-// claimantBefore is the hostname ownership order: creationTimestamp, then
-// namespace, then name.
+// claimantBefore reports whether a precedes b in hostname ownership:
+// creationTimestamp, then namespace, then name. Namespace and name are compared
+// field by field, not through the "/"-joined String(), which would order "a-x"
+// before "a" ("-" < "/") and invert the namespace tie-break.
 func claimantBefore(a, b *cfgwv1.AccessPolicy) bool {
 	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 		return a.CreationTimestamp.Before(&b.CreationTimestamp)
 	}
-	return policyKey(a).String() < policyKey(b).String()
+	if a.Namespace != b.Namespace {
+		return a.Namespace < b.Namespace
+	}
+	return a.Name < b.Name
+}
+
+// precedes orders a claimant record against a policy by the same rule.
+func (c claimant) precedes(policy *cfgwv1.AccessPolicy) bool {
+	if !c.created.Equal(&policy.CreationTimestamp) {
+		return c.created.Before(&policy.CreationTimestamp)
+	}
+	if c.key.Namespace != policy.Namespace {
+		return c.key.Namespace < policy.Namespace
+	}
+	return c.key.Name < policy.Name
 }
 
 // RouteServedHostnames is the deduped, sorted set of hostnames route serves
@@ -379,15 +448,45 @@ func parentRefIsGateway(ref *gatewayv1.ParentReference) bool {
 	return group == gatewayv1.GroupVersion.Group && kind == "Gateway"
 }
 
-// SetupWithManager registers the reconciler for every AccessPolicy, and re-runs
-// the policies that target a route when it appears, changes, or reports new
-// status.
+// SetupWithManager registers the reconciler for every AccessPolicy. Two watches
+// re-run the policies whose claim can change without an edit to themselves: an
+// HTTPRoute's status, and any other AccessPolicy appearing or going away.
 func (r *AccessPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("accesspolicy").
 		For(&cfgwv1.AccessPolicy{}).
 		Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.policiesTargetingRoute)).
+		Watches(&cfgwv1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.policiesForTransfer)).
 		Complete(r)
+}
+
+// policiesForTransfer enqueues every other AccessPolicy whenever any AccessPolicy
+// changes, so deleting the owner of a hostname re-runs the policies that were
+// Conflicted on it and they take over without waiting for an unrelated event.
+// This deliberately fans out to every policy instead of mapping by shared
+// hostname: the transfer must not depend on resolving a policy that is
+// disappearing, and a full list is cheap at this scale.
+func (r *AccessPolicyReconciler) policiesForTransfer(ctx context.Context, obj client.Object) []reconcile.Request {
+	changed, ok := obj.(*cfgwv1.AccessPolicy)
+	if !ok {
+		return nil
+	}
+
+	policies := &cfgwv1.AccessPolicyList{}
+	if err := r.List(ctx, policies); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to list AccessPolicies for ownership transfer", "accesspolicy", changed.Name)
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		if policyKey(policy) == policyKey(changed) {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: policyKey(policy)})
+	}
+	return requests
 }
 
 // policiesTargetingRoute enqueues every AccessPolicy in the route's namespace
