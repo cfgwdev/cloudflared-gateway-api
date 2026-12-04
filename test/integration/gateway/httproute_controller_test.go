@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -408,4 +409,115 @@ func ourResolvedRefs(t *testing.T, namespace string, name string) (string, bool)
 		return condition.Reason, condition.Status == metav1.ConditionTrue
 	}
 	return "", false
+}
+
+// DNS is Gateway-driven and declarative: the Gateway publishes its own address
+// plus every hostname an accepted, resolved route serves through it.
+func TestAcceptedRouteAddsHostnameToDNS(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-accepted", "test-dns-accepted-config", "example.com")
+	createBackendService(t, "default", "app")
+	createGateway(t, "test-dns-accepted", "dns-gw")
+	createRoute(t, "default", "dns-route", types.NamespacedName{Name: "dns-gw"}, "shop.example.com")
+
+	reconcileRoute(t, "default", "dns-route")
+	reconcileWith(t, reconciler, "dns-gw")
+	reconcileWith(t, reconciler, "dns-gw")
+
+	assert.Contains(t, provisioner.lastWrite(), "shop.example.com", "the route hostname must be published")
+	assert.Contains(t, provisioner.lastWrite(), "dns-gw-default.example.com", "the Gateway address stays published")
+}
+
+// Removing the route must remove the hostname: the set is recomputed, not
+// accumulated.
+func TestDeletedRouteRemovesHostname(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-deleted", "test-dns-deleted-config", "example.com")
+	createBackendService(t, "default", "app")
+	createGateway(t, "test-dns-deleted", "gone-gw")
+	route := createRoute(t, "default", "gone-route", types.NamespacedName{Name: "gone-gw"}, "gone.example.com")
+
+	reconcileRoute(t, "default", "gone-route")
+	reconcileWith(t, reconciler, "gone-gw")
+	reconcileWith(t, reconciler, "gone-gw")
+	require.Contains(t, provisioner.lastWrite(), "gone.example.com")
+
+	require.NoError(t, k8sClient.Delete(testCtx, route))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(testCtx, types.NamespacedName{Namespace: "default", Name: "gone-route"}, &gatewayv1.HTTPRoute{}))
+	}, waitTimeout, waitInterval, "the route was never deleted")
+
+	reconcileWith(t, reconciler, "gone-gw")
+
+	assert.NotContains(t, provisioner.lastWrite(), "gone.example.com", "a deleted route must not keep its DNS record")
+	assert.Contains(t, provisioner.lastWrite(), "gone-gw-default.example.com")
+}
+
+// A route that attaches but cannot resolve its backend must not advertise DNS:
+// publishing the name would send traffic to a Gateway that cannot serve it.
+func TestUnresolvedRouteGetsNoDNS(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-unresolved", "test-dns-unresolved-config", "example.com")
+	createGateway(t, "test-dns-unresolved", "broken-gw")
+	route := createRoute(t, "default", "broken-route", types.NamespacedName{Name: "broken-gw"}, "broken.example.com")
+	route.Spec.Rules[0].BackendRefs[0].Name = "absent"
+	require.NoError(t, k8sClient.Update(testCtx, route))
+
+	reconcileRoute(t, "default", "broken-route")
+	reconcileWith(t, reconciler, "broken-gw")
+	reconcileWith(t, reconciler, "broken-gw")
+
+	assert.Equal(t, string(gatewayv1.RouteReasonBackendNotFound), resolvedRefsCondition(t, getRoute(t, "default", "broken-route")).Reason)
+	assert.NotContains(t, provisioner.lastWrite(), "broken.example.com")
+}
+
+// The orphan sweep reads live hostnames cluster-wide. If it only knew about the
+// Gateway address, it would delete every route hostname the Gateway published —
+// every ten minutes.
+func TestOrphanSweepKeepsRouteHostnames(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-sweep", "test-dns-sweep-config", "example.com")
+	createBackendService(t, "default", "app")
+	createGateway(t, "test-dns-sweep", "swept-gw")
+	createRoute(t, "default", "swept-route", types.NamespacedName{Name: "swept-gw"}, "kept.example.com")
+
+	reconcileRoute(t, "default", "swept-route")
+	reconcileWith(t, reconciler, "swept-gw")
+	reconcileWith(t, reconciler, "swept-gw")
+
+	sweeper := &gateway.OrphanSweeper{Client: k8sClient, Provisioner: provisioner}
+	require.NoError(t, sweeper.Sweep(testCtx))
+
+	assert.Contains(t, provisioner.swept(), "kept.example.com", "a served route hostname is live, not an orphan")
+	assert.Contains(t, provisioner.swept(), "swept-gw-default.example.com")
+}
+
+// Deleting a Gateway must remove the DNS records of the routes it served, not
+// only its own address.
+func TestTeardownRemovesRouteHostnames(t *testing.T) {
+	provisioner := newRecordingProvisioner()
+	reconciler := newGatewayReconciler(provisioner)
+
+	createGatewayClassWithDomain(t, "test-dns-teardown", "test-dns-teardown-config", "example.com")
+	createBackendService(t, "default", "app")
+	gw := createGateway(t, "test-dns-teardown", "teardown-dns-gw")
+	createRoute(t, "default", "teardown-route", types.NamespacedName{Name: "teardown-dns-gw"}, "helped.example.com")
+
+	reconcileRoute(t, "default", "teardown-route")
+	reconcileWith(t, reconciler, "teardown-dns-gw")
+	reconcileWith(t, reconciler, "teardown-dns-gw")
+
+	require.NoError(t, k8sClient.Delete(testCtx, gw))
+	reconcileWith(t, reconciler, "teardown-dns-gw")
+
+	assert.Contains(t, provisioner.removedHostnames(), "helped.example.com",
+		"a route hostname the Gateway published must be removed with it")
 }

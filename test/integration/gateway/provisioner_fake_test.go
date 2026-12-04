@@ -13,12 +13,13 @@ import (
 type recordingProvisioner struct {
 	gateway.NoopProvisioner
 
-	mu        sync.Mutex
-	ensured   []string
-	deleted   []string
-	catchAlls []string
-	written   []string
-	removed   []string
+	mu         sync.Mutex
+	ensured    []string
+	deleted    []string
+	catchAlls  []string
+	written    []string
+	lastEnsure []string
+	removed    []string
 
 	failDeleteTunnel   error
 	tunnelIDs          map[string]string
@@ -80,6 +81,7 @@ func (p *recordingProvisioner) EnsureDNS(_ context.Context, _ gateway.TunnelRef,
 	defer p.mu.Unlock()
 
 	p.written = append(p.written, hostnames...)
+	p.lastEnsure = append([]string(nil), hostnames...)
 	return nil
 }
 
@@ -118,6 +120,14 @@ func (p *recordingProvisioner) swept() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.sweptHostnames...)
+}
+
+// lastWrite is the hostname set of the most recent EnsureDNS call: the DNS state
+// the Gateway is currently asking for.
+func (p *recordingProvisioner) lastWrite() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.lastEnsure...)
 }
 
 func (p *recordingProvisioner) writtenHostnames() []string {

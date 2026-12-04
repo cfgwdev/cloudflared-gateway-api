@@ -7,6 +7,8 @@ import (
 	"github.com/cfgwdev/cloudflared-gateway-api/pkg/exposure"
 	"github.com/cloudflare/cloudflare-go"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const WhateverTunnelId = "whatever"
@@ -489,7 +491,7 @@ func Test_syncDNSRecord(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotCreate, gotUpdate, gotDelete, err := syncDNSRecord(
+			gotCreate, gotUpdate, gotDelete, _, err := syncDNSRecord(
 				tt.args.logger,
 				tt.args.exposures,
 				tt.args.existedCNAMERecords,
@@ -665,4 +667,63 @@ func Test_parseTXTContent(t *testing.T) {
 	if result.Tunnel != "my-tunnel" {
 		t.Errorf("parseTXTContent() Tunnel = %v, want %v", result.Tunnel, "my-tunnel")
 	}
+}
+
+// Ownership is name + content: a CNAME whose TXT names another tunnel belongs to
+// that tunnel. Taking it over would let two Gateways fight over one hostname, and
+// whichever reconciled last would silently win.
+func TestSyncDNSRecordRefusesForeignOwnership(t *testing.T) {
+	foreignContent, err := renderTXTContent("tunnel-b")
+	require.NoError(t, err)
+
+	cnames := []cloudflare.DNSRecord{{
+		ID:      "cname-b",
+		Name:    "shop.example.com",
+		Type:    "CNAME",
+		Content: "b.cfargotunnel.com",
+	}}
+	txts := []cloudflare.DNSRecord{{
+		ID:      "txt-b",
+		Name:    managedTXTRecordName("shop.example.com"),
+		Type:    "TXT",
+		Content: foreignContent,
+	}}
+
+	creates, updates, deletes, conflicts, err := syncDNSRecord(logr.Discard(),
+		[]exposure.Exposure{{Hostname: "shop.example.com"}}, cnames, txts, "a-id", "tunnel-a")
+	require.NoError(t, err)
+
+	assert.Empty(t, creates, "the record exists, so nothing is created")
+	assert.Empty(t, updates, "a record owned by another tunnel must not be repointed")
+	assert.Empty(t, deletes, "and it must not be deleted either")
+	assert.Equal(t, []string{"shop.example.com"}, conflicts)
+}
+
+// A record with no ownership TXT is unclaimed: taking it over keeps the upgrade
+// path working for hostnames a user created before installing the controller.
+func TestSyncDNSRecordAdoptsUnownedRecord(t *testing.T) {
+	cnames := []cloudflare.DNSRecord{{
+		ID:      "cname-free",
+		Name:    "shop.example.com",
+		Type:    "CNAME",
+		Content: "somewhere.else.example.net",
+	}}
+
+	creates, updates, _, conflicts, err := syncDNSRecord(logr.Discard(),
+		[]exposure.Exposure{{Hostname: "shop.example.com"}}, cnames, nil, "a-id", "tunnel-a")
+	require.NoError(t, err)
+
+	assert.Len(t, updates, 1, "the unowned CNAME is repointed at this tunnel")
+	assert.Len(t, creates, 1, "and the ownership TXT is written")
+	assert.Empty(t, conflicts)
+}
+
+// The conflict reaches the Gateway as an error the reconciler can classify and
+// report, so the message must name the hostnames.
+func TestHostnameConflictErrorIsClassifiable(t *testing.T) {
+	err := error(&HostnameConflictError{Hostnames: []string{"shop.example.com", "api.example.com"}})
+
+	assert.ErrorIs(t, err, ErrHostnameOwnedByAnotherTunnel)
+	assert.Contains(t, err.Error(), "shop.example.com")
+	assert.Contains(t, err.Error(), "api.example.com")
 }
