@@ -20,9 +20,9 @@ RUN --mount=type=cache,target=/go \
   CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH GO111MODULE=on \
   sh -c ' \
     if [ "$COVER" = "1" ]; then \
-      go build -cover -coverpkg=./... -o cloudflare-tunnel-ingress-controller ./cmd/controller; \
+      go build -cover -coverpkg=./... -o cfgw-gateway-controller ./cmd/controller; \
     else \
-      go build -ldflags="-s -w" -o cloudflare-tunnel-ingress-controller ./cmd/controller; \
+      go build -ldflags="-s -w" -o cfgw-gateway-controller ./cmd/controller; \
     fi \
   '
 
@@ -39,9 +39,9 @@ ENV GOCOVERDIR=/tmp/coverage
 
 # Select runtime based on COVER arg
 FROM runtime-cover-${COVER}
-LABEL org.opencontainers.image.source=https://github.com/STRRL/cloudflare-tunnel-ingress-controller
+LABEL org.opencontainers.image.source=https://github.com/cfgwdev/cloudflared-gateway-api
 WORKDIR /
-COPY --from=builder /workspace/cloudflare-tunnel-ingress-controller /usr/bin/cloudflare-tunnel-ingress-controller
+COPY --from=builder /workspace/cfgw-gateway-controller /usr/bin/cfgw-gateway-controller
 USER nonroot:nonroot
 
-ENTRYPOINT ["cloudflare-tunnel-ingress-controller"]
+ENTRYPOINT ["cfgw-gateway-controller"]

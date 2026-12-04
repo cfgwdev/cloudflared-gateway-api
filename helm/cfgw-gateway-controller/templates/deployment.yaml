@@ -1,14 +1,14 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "cloudflare-tunnel-ingress-controller.fullname" . }}
+  name: {{ include "cfgw-gateway-controller.fullname" . }}
   labels:
-    {{- include "cloudflare-tunnel-ingress-controller.labels" . | nindent 4 }}
+    {{- include "cfgw-gateway-controller.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "cloudflare-tunnel-ingress-controller.selectorLabels" . | nindent 6 }}
+      {{- include "cfgw-gateway-controller.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
@@ -17,13 +17,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "cloudflare-tunnel-ingress-controller.selectorLabels" . | nindent 8 }}
+        {{- include "cfgw-gateway-controller.selectorLabels" . | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "cloudflare-tunnel-ingress-controller.serviceAccountName" . }}
+      serviceAccountName: {{ include "cfgw-gateway-controller.serviceAccountName" . }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -33,7 +33,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
-            - cloudflare-tunnel-ingress-controller
+            - cfgw-gateway-controller
             - --cloudflare-api-token=$(CLOUDFLARE_API_TOKEN)
             - --cloudflare-account-id=$(CLOUDFLARE_ACCOUNT_ID)
             - --namespace=$(NAMESPACE)
@@ -51,7 +51,7 @@ spec:
             - --leader-elect
             {{- end }}
             - --cloudflared-deployment-config=/etc/cloudflared-config/config.json
-            - --controller-deployment-name={{ include "cloudflare-tunnel-ingress-controller.fullname" . }}
+            - --controller-deployment-name={{ include "cfgw-gateway-controller.fullname" . }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             - --health-probe-bind-address=:{{ .Values.healthProbe.port }}
           env:
@@ -113,7 +113,7 @@ spec:
       volumes:
         - name: cloudflared-config
           configMap:
-            name: {{ include "cloudflare-tunnel-ingress-controller.fullname" . }}-cloudflared-config
+            name: {{ include "cfgw-gateway-controller.fullname" . }}-cloudflared-config
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

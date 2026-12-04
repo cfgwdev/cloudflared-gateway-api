@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "cloudflare-tunnel-ingress-controller.fullname" . }}-cloudflared-config
+  name: {{ include "cfgw-gateway-controller.fullname" . }}-cloudflared-config
   labels:
-    {{- include "cloudflare-tunnel-ingress-controller.labels" . | nindent 4 }}
+    {{- include "cfgw-gateway-controller.labels" . | nindent 4 }}
 data:
   config.json: |
     {{- $config := dict }}

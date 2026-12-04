@@ -15,7 +15,7 @@ import (
 // reconcile and nothing is ever provisioned.
 func TestShippedRBACAllowsGatewayWrites(t *testing.T) {
 	for _, path := range []string{
-		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
 		"../../hack/dev/deployment.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -33,7 +33,7 @@ func TestShippedRBACAllowsGatewayWrites(t *testing.T) {
 // The install identity comes from the kube-system namespace UID, so the shipped
 // RBAC has to let the controller read it.
 func TestShippedRBACAllowsReadingTheClusterIdentity(t *testing.T) {
-	body, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml")
+	body, err := os.ReadFile("../../helm/cfgw-gateway-controller/templates/clusterrole.yaml")
 	require.NoError(t, err)
 
 	assert.Contains(t, verbsOf(t, string(body), "namespaces"), "get")
@@ -51,7 +51,7 @@ func TestShippedRBACAllowsRouteStatusWrites(t *testing.T) {
 	}
 
 	for _, path := range []string{
-		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
 		"../../hack/dev/deployment.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -74,7 +74,7 @@ func TestShippedRBACAllowsRouteStatusWrites(t *testing.T) {
 // everything.
 func TestShippedRBACAllowsRouteTableWrites(t *testing.T) {
 	for _, path := range []string{
-		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
 		"../../hack/dev/deployment.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -94,7 +94,7 @@ func TestShippedRBACAllowsRouteTableWrites(t *testing.T) {
 // with no identity and the Deployment never becomes Ready.
 func TestShippedRBACAllowsProxyIdentityWrites(t *testing.T) {
 	for _, path := range []string{
-		"../../helm/cloudflare-tunnel-ingress-controller/templates/clusterrole.yaml",
+		"../../helm/cfgw-gateway-controller/templates/clusterrole.yaml",
 		"../../hack/dev/deployment.yaml",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestShippedRBACAllowsProxyIdentityWrites(t *testing.T) {
 // The proxy runs as its own ServiceAccount, so the read grant it needs must live
 // in a dedicated ClusterRole rather than in the controller's role.
 func TestChartShipsProxyClusterRole(t *testing.T) {
-	body, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/proxy-clusterrole.yaml")
+	body, err := os.ReadFile("../../helm/cfgw-gateway-controller/templates/proxy-clusterrole.yaml")
 	require.NoError(t, err, "the proxy ClusterRole the RoleBindings point at must ship with the chart")
 
 	assert.Contains(t, string(body), "name: cfgw-proxy", "the RoleBindings reference this name")
@@ -161,11 +161,11 @@ func verbsOf(t *testing.T, body string, resource string) map[string]bool {
 // has to pass it: an install that never sets GatewayClassConfig.spec.proxyImage
 // would otherwise pull a tag nothing publishes and every Gateway would answer 1033.
 func TestChartPassesTheProxyImage(t *testing.T) {
-	deployment, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/deployment.yaml")
+	deployment, err := os.ReadFile("../../helm/cfgw-gateway-controller/templates/deployment.yaml")
 	require.NoError(t, err)
 	assert.Contains(t, string(deployment), "--proxy-image={{ .Values.proxyImage }}")
 
-	values, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/values.yaml")
+	values, err := os.ReadFile("../../helm/cfgw-gateway-controller/values.yaml")
 	require.NoError(t, err)
 	assert.Contains(t, string(values), "\nproxyImage:", "the key has to exist for the template to render")
 }
@@ -189,11 +189,11 @@ func TestDevManifestShipsTheProxyClusterRole(t *testing.T) {
 // The dry-run switch is what makes the data plane testable without a Cloudflare
 // account. Losing it silently turns the smoke script back into a dead end.
 func TestChartExposesTheDryRunSwitch(t *testing.T) {
-	values, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/values.yaml")
+	values, err := os.ReadFile("../../helm/cfgw-gateway-controller/values.yaml")
 	require.NoError(t, err)
 	assert.Contains(t, string(values), "dryRun:")
 
-	deployment, err := os.ReadFile("../../helm/cloudflare-tunnel-ingress-controller/templates/deployment.yaml")
+	deployment, err := os.ReadFile("../../helm/cfgw-gateway-controller/templates/deployment.yaml")
 	require.NoError(t, err)
 	assert.Contains(t, string(deployment), "--cloudflare-dry-run")
 }

@@ -7,7 +7,7 @@
 
 TLDR; This project simplifies exposing Kubernetes services to the internet easily and securely using Cloudflare Tunnel.
 
-We'd love to hear how the project works for you—please take a minute to fill out the short community survey: [cloudflare-tunnel-ingress-controller feedback](https://forms.gle/GqZomrLdb1vzyVJDA).
+We'd love to hear how the project works for you—please take a minute to fill out the short community survey: [cfgw-gateway-controller feedback](https://forms.gle/GqZomrLdb1vzyVJDA).
 
 ## Prerequisites
 
@@ -27,10 +27,10 @@ Install the controller with Helm:
 
 ```bash
 helm upgrade --install --wait \
-  cloudflare-tunnel-ingress-controller \
-  cloudflare-tunnel-ingress-controller \
+  cfgw-gateway-controller \
+  cfgw-gateway-controller \
   --repo https://helm.strrl.dev \
-  --namespace cloudflare-tunnel-ingress-controller \
+  --namespace cfgw-gateway-controller \
   --create-namespace \
   --set cloudflare.apiToken="<CLOUDFLARE_API_TOKEN>" \
   --set cloudflare.accountId="<CLOUDFLARE_ACCOUNT_ID>" \
@@ -64,7 +64,7 @@ To speed up local development and testing, you can use [Act](https://github.com/
 act -W .github/workflows/unit-test.yaml
 ```
 
-You can view all available workflows [here](https://github.com/STRRL/cloudflare-tunnel-ingress-controller/tree/master/.github/workflows).
+You can view all available workflows [here](https://github.com/cfgwdev/cloudflared-gateway-api/tree/master/.github/workflows).
 
 ### Local Development with Skaffold
 
@@ -86,7 +86,7 @@ There are two ways to provide the required secret:
 
    ```bash
    kubectl create secret generic cloudflare-api \
-     -n cloudflare-tunnel-ingress-controller-dev \
+     -n cfgw-gateway-controller-dev \
      --from-literal=api-token='your_api_token' \
      --from-literal=cloudflare-account-id='your_account_id' \
      --from-literal=cloudflare-tunnel-name='your_tunnel_name'
@@ -106,7 +106,7 @@ When you run `skaffold dev`, the secret defined in `cloudflare-api.yaml` will be
    kind: Secret
    metadata:
     name: cloudflare-api
-    namespace: cloudflare-tunnel-ingress-controller-dev
+    namespace: cfgw-gateway-controller-dev
    stringData:
      api-token: "<your_api_token>"
      cloudflare-account-id: "<your_account_id>"

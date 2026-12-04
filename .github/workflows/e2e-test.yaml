@@ -87,7 +87,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID=${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_TUNNEL_NAME=${{ secrets.CLOUDFLARE_TUNNEL_NAME }}
           E2E_BASE_DOMAIN=${{ secrets.E2E_BASE_DOMAIN || github.event.inputs.base_domain }}
-          E2E_CONTROLLER_IMAGE=cloudflare-tunnel-ingress-controller:e2e
+          E2E_CONTROLLER_IMAGE=cfgw-gateway-controller:e2e
           EOF
 
       - name: Build e2e controller image

@@ -1,4 +1,4 @@
-# Default values for cloudflare-tunnel-ingress-controller.
+# Default values for cfgw-gateway-controller.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
@@ -21,7 +21,7 @@ cloudflare:
 replicaCount: 1
 
 image:
-  repository: cr.strrl.dev/strrl/cloudflare-tunnel-ingress-controller
+  repository: ghcr.io/cfgwdev/cfgw-gateway-controller
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
@@ -94,7 +94,7 @@ affinity: {}
 #   Free: 100 chars | Pro/Business/Enterprise: 500 chars
 # If the rendered comment exceeds your plan's limit, the Cloudflare API will reject it.
 # See: https://developers.cloudflare.com/dns/manage-dns-records/reference/record-attributes/
-dnsCommentTemplate: "managed by cloudflare-tunnel-ingress-controller, tunnel [{{.TunnelName}}]"
+dnsCommentTemplate: "managed by cfgw-gateway-controller, tunnel [{{.TunnelName}}]"
 
 clusterDomain: cluster.local
 
