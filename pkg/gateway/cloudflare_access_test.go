@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -266,84 +266,159 @@ func TestEnsureAccessAppUpdateReplaysApplicationKnobs(t *testing.T) {
 	require.Equal(t, []string{"idp-1", "idp-2"}, updates[0].AllowedIdps)
 	require.Equal(t, "strict", updates[0].SameSiteCookieAttribute)
 	require.Equal(t, "ask the platform team", updates[0].CustomDenyMessage)
+	require.NotContains(t, accessParamFields(t, updates[0]), "policies",
+		"replaceAccessPolicies owns policy lifecycle, so the update must carry no policies")
 }
 
-// buildAccessApp decides what an application is; the update path replays all of
-// it, or a knob silently reverts to its Cloudflare default on the second
-// reconcile. Comparing the two payloads' JSON keys — instead of listing the knobs
-// here — is what turns a future knob forgotten in the update mapping into a red
-// test rather than a silent production drift.
+// updateAccessApp is only correct if it replays every field of the create payload,
+// so this fills the whole cloudflare-go type with distinct sentinels and compares
+// the two payloads field by field. Walking the type rather than a hand-kept spec
+// fixture is what makes it fail when the library adds a field, when the mapping
+// forgets one and when one is copied from the wrong source: a fixture can only
+// cover the knobs somebody remembered to write into it, which is the same failure
+// mode the mapping has.
 func TestAccessAppUpdateReplaysEveryCreateField(t *testing.T) {
-	server := &accessAPIServer{}
-	provisioner := testAccessProvisioner(t, server)
-	server.tags = AccessOwnershipTags()
-	server.apps = []cloudflare.AccessApplication{accessOwnedApp("ours", "app.example.com")}
+	create := sentinelAccessApp(t)
+	update := updateAccessApp("app-id", create)
 
-	spec := everyAccessAppKnobSpec()
-	require.NoError(t, provisioner.EnsureAccessApp(context.Background(), "app.example.com", spec))
-
-	updates := server.applicationUpdates()
-	require.Len(t, updates, 1, "the owned application is updated exactly once")
-
-	// id names the application being replaced and is absent from a create;
-	// policies are owned by replaceAccessPolicies and deliberately unset here.
+	require.NotContains(t, accessParamFields(t, update), "policies",
+		"the update struct's policies mean 'leave them alone'; nil is the rule")
+	// id names the application being updated and has no create-side counterpart.
 	require.Equal(t,
-		accessParamsKeys(t, buildAccessApp("app.example.com", spec), "id", "policies"),
-		accessParamsKeys(t, updates[0], "id", "policies"),
+		accessParamFields(t, create, "id", "policies"),
+		accessParamFields(t, update, "id", "policies"),
 	)
+	requireReplayedPointers(t, create, update)
 }
 
-// everyAccessAppKnobSpec sets every application-level knob the CRD exposes, so a
-// field added to buildAccessApp but not to the update mapping shows up as a
-// payload difference.
-func everyAccessAppKnobSpec() cfgwv1.AccessPolicySpec {
-	spec := allowEveryoneSpec()
-	spec.SessionDuration = ptr.To("12h")
-	spec.AllowedIDPs = []string{"idp-1", "idp-2"}
-	spec.AutoRedirectToIdentity = ptr.To(true)
-	spec.EnableBindingCookie = ptr.To(true)
-	spec.HTTPOnlyCookieAttribute = ptr.To(false)
-	spec.SameSiteCookieAttribute = ptr.To("lax")
-	spec.CORS = &cfgwv1.AccessCORS{
-		AllowedMethods:   []string{http.MethodGet},
-		AllowedOrigins:   []string{"https://portal.example.com"},
-		AllowedHeaders:   []string{"X-Request-Id"},
-		AllowAllMethods:  true,
-		AllowAllHeaders:  true,
-		AllowAllOrigins:  true,
-		AllowCredentials: true,
-		MaxAge:           600,
+// sentinelAccessApp builds a create payload whose every field carries a value that
+// is unique to that field, so no mapping mistake can produce it by accident.
+func sentinelAccessApp(t *testing.T) cloudflare.CreateAccessApplicationParams {
+	t.Helper()
+	var params cloudflare.CreateAccessApplicationParams
+	fillAccessSentinels(t, reflect.ValueOf(&params).Elem(), "")
+	return params
+}
+
+// fillAccessSentinels walks a params value the way encoding/json does: an embedded
+// struct is flattened into its parent, every other field is filled.
+func fillAccessSentinels(t *testing.T, value reflect.Value, prefix string) {
+	t.Helper()
+	typ := value.Type()
+	for index := 0; index < typ.NumField(); index++ {
+		field := typ.Field(index)
+		if !field.IsExported() {
+			// encoding/json ignores it too, so it cannot reach the payload.
+			continue
+		}
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			fillAccessSentinels(t, value.Field(index), prefix+accessJSONName(field)+".")
+			continue
+		}
+		fillAccessSentinel(t, value.Field(index), prefix+accessJSONName(field))
 	}
-	spec.CustomDenyMessage = ptr.To("ask the platform team")
-	spec.CustomDenyURL = ptr.To("https://denied.example.com")
-	spec.AppLauncherVisible = ptr.To(false)
-	spec.SkipInterstitial = ptr.To(true)
-	return spec
 }
 
-// accessParamsKeys returns the JSON keys a params struct actually sends, sorted. A
-// nil pointer and an unset field mean the same thing to Cloudflare, so a key whose
-// value is null is not counted as sent.
-func accessParamsKeys(t *testing.T, params any, omit ...string) []string {
+// fillAccessSentinel gives one field a non-zero value that no other field shares.
+// An interface is the one field it cannot fill: the SCIM authentication interface
+// has unexported methods, so the only reachable value is nil, which encoding/json
+// writes as null on both sides anyway.
+func fillAccessSentinel(t *testing.T, value reflect.Value, label string) {
+	t.Helper()
+	switch value.Kind() {
+	case reflect.String:
+		value.SetString("sentinel:" + label)
+	case reflect.Bool:
+		value.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value.SetInt(1)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		value.SetUint(1)
+	case reflect.Pointer:
+		value.Set(reflect.New(value.Type().Elem()))
+		fillAccessSentinel(t, value.Elem(), label)
+	case reflect.Slice:
+		value.Set(reflect.MakeSlice(value.Type(), 1, 1))
+		fillAccessSentinel(t, value.Index(0), label)
+	case reflect.Map:
+		value.Set(reflect.MakeMap(value.Type()))
+		key := reflect.New(value.Type().Key()).Elem()
+		fillAccessSentinel(t, key, label+".key")
+		element := reflect.New(value.Type().Elem()).Elem()
+		fillAccessSentinel(t, element, label+".value")
+		value.SetMapIndex(key, element)
+	case reflect.Struct:
+		fillAccessSentinels(t, value, label+".")
+	case reflect.Interface:
+		return
+	default:
+		t.Fatalf("field %s has kind %s, which sentinelAccessApp cannot fill; teach it before trusting this guard", label, value.Kind())
+	}
+}
+
+func accessJSONName(field reflect.StructField) string {
+	if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); name != "" && name != "-" {
+		return name
+	}
+	return field.Name
+}
+
+// accessParamFields returns the JSON fields a params struct actually sends. The
+// values are kept, not just the names: a mapping that copies the wrong source
+// sends the right key with the wrong value.
+func accessParamFields(t *testing.T, params any, omit ...string) map[string]string {
 	t.Helper()
 	encoded, err := json.Marshal(params)
 	require.NoError(t, err)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(encoded, &fields))
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &raw))
 
-	skipped := make(map[string]bool, len(omit))
-	for _, key := range omit {
-		skipped[key] = true
-	}
-	keys := make([]string, 0, len(fields))
-	for key, value := range fields {
-		if skipped[key] || string(value) == "null" {
+	fields := make(map[string]string, len(raw))
+	for key, value := range raw {
+		if string(value) == "null" {
+			// A nil pointer and an unset field mean the same thing to
+			// Cloudflare, so neither counts as sent.
 			continue
 		}
-		keys = append(keys, key)
+		fields[key] = string(value)
 	}
-	sort.Strings(keys)
-	return keys
+	for _, key := range omit {
+		delete(fields, key)
+	}
+	return fields
+}
+
+// A bool carries two values, so two *bool fields filled with the same one are
+// indistinguishable in JSON. updateAccessApp copies pointers rather than
+// allocating, so comparing the pointers themselves catches a transposed source
+// that a value comparison cannot see.
+func requireReplayedPointers(t *testing.T, create cloudflare.CreateAccessApplicationParams, update cloudflare.UpdateAccessApplicationParams) {
+	t.Helper()
+	requireReplayedPointerFields(t, reflect.ValueOf(create), reflect.ValueOf(update))
+}
+
+func requireReplayedPointerFields(t *testing.T, created, updated reflect.Value) {
+	t.Helper()
+	for index := 0; index < updated.NumField(); index++ {
+		field := updated.Type().Field(index)
+		target := updated.Field(index)
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			requireReplayedPointerFields(t, created.FieldByName(field.Name), target)
+			continue
+		}
+		source := created.FieldByName(field.Name)
+		if !source.IsValid() || source.Type() != target.Type() {
+			// id has no create-side counterpart, and Policies — the one field
+			// whose Go type differs between the structs — is deliberately left
+			// nil, which the payload comparison asserts separately.
+			continue
+		}
+		if target.Kind() != reflect.Pointer {
+			continue
+		}
+		require.Equalf(t, source.Pointer(), target.Pointer(),
+			"%s replays a pointer from another field", field.Name)
+	}
 }
 
 // An application this installation owns is deleted, and one that is already gone is

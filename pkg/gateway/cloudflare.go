@@ -232,9 +232,10 @@ func (e *ForeignAccessApplicationError) Error() string {
 // two Cloudflare structs carry the same fields, and copying a chosen subset is
 // what used to revert every application-level knob — allowed IdPs, cookie
 // attributes, CORS, deny page — to its Cloudflare default on the second
-// reconcile. The mapping is field for field so a knob added to buildAccessApp
-// costs one line here; TestAccessAppUpdateReplaysEveryCreateField fails until it
-// is added, so the omission cannot reach production silently.
+// reconcile. The mapping is field for field, including the fields no caller sets
+// today: TestAccessAppUpdateReplaysEveryCreateField fills every field of the
+// create type with a distinct sentinel and compares the two payloads, so a field
+// the mapping omits fails that test rather than reaching Cloudflare unwritten.
 //
 // Policies are deliberately nil. On the update struct they are a *[]string
 // meaning "leave the existing policies alone", and replaceAccessPolicies owns
