@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	cfgwv1 "github.com/cfgwdev/cloudflared-gateway-api/apis/v1alpha1"
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -68,6 +69,11 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 		return err
 	}
 
+	liveAccessHostnames, err := s.liveAccessHostnames(ctx)
+	if err != nil {
+		return err
+	}
+
 	tunnels, err := s.Provisioner.ListTunnels(ctx)
 	if err != nil {
 		return errors.Wrap(err, "list tunnels")
@@ -88,7 +94,42 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	if err := s.Provisioner.SweepOrphanDNS(ctx, sets.List(liveHostnames)); err != nil {
 		return errors.Wrap(err, "sweep orphaned DNS records")
 	}
+	if err := s.Provisioner.SweepOrphanAccessApps(ctx, sets.List(liveAccessHostnames)); err != nil {
+		return errors.Wrap(err, "sweep orphaned Access applications")
+	}
 	return nil
+}
+
+// liveAccessHostnames returns every hostname a live AccessPolicy may still
+// protect. The hostnames come from the target routes' spec, never from their
+// status or the listener intersection: a status write that has not landed yet
+// must never make a live protection look orphaned, which would open an
+// unauthenticated window. A hostname held by a route nothing serves only keeps
+// a harmless app alive. Terminating and invalid policies are excluded because
+// the reconciler already tore down what they protected.
+func (s *OrphanSweeper) liveAccessHostnames(ctx context.Context) (sets.Set[string], error) {
+	policies := &cfgwv1.AccessPolicyList{}
+	if err := s.List(ctx, policies); err != nil {
+		return nil, errors.Wrap(err, "list AccessPolicies")
+	}
+
+	hostnames := sets.New[string]()
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		if !policy.DeletionTimestamp.IsZero() || !cfgwv1.HasRule(policy.Spec) {
+			continue
+		}
+		routes, err := resolvableRoutes(ctx, s.Client, policy)
+		if err != nil {
+			return nil, err
+		}
+		for _, route := range routes {
+			for _, hostname := range route.Spec.Hostnames {
+				hostnames.Insert(string(hostname))
+			}
+		}
+	}
+	return hostnames, nil
 }
 
 // live returns the tunnel names and DNS hostnames of every Gateway this
