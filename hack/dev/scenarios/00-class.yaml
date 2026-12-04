@@ -1,0 +1,19 @@
+---
+apiVersion: cfgw.dev/v1alpha1
+kind: GatewayClassConfig
+metadata:
+  name: default
+spec:
+  baseDomain: 0xk3m.dev
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: cloudflare-tunnel
+spec:
+  controllerName: cfgw.dev/controller
+  description: Cloudflare Tunnel data plane, one tunnel per Gateway
+  parametersRef:
+    group: cfgw.dev
+    kind: GatewayClassConfig
+    name: default

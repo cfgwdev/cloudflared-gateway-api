@@ -1,0 +1,276 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudflare-tunnel-ingress-controller
+  namespace: gateway
+  labels:
+    app: cloudflare-tunnel-ingress-controller
+spec:
+  clusterIP: None
+  selector:
+    app: cloudflare-tunnel-ingress-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudflare-tunnel-ingress-controller
+  labels:
+    app: cloudflare-tunnel-ingress-controller
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - rolebindings
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - services
+      - endpoints
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - create
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gatewayclasses/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    verbs:
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - delete
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - httproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - httproutes/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - referencegrants
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways/status
+    verbs:
+      - update
+      - patch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - cfgw.dev
+    resources:
+      - gatewayclassconfigs
+      - routetables
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cloudflare-tunnel-ingress-controller
+  namespace: gateway
+  labels:
+    app: cloudflare-tunnel-ingress-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloudflare-tunnel-ingress-controller
+  labels:
+    app: cloudflare-tunnel-ingress-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cloudflare-tunnel-ingress-controller
+subjects:
+  - name: cloudflare-tunnel-ingress-controller
+    kind: ServiceAccount
+    # hardcoded namespace for dev
+    namespace: gateway
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflare-tunnel-ingress-controller
+  namespace: gateway
+  labels:
+    app: cloudflare-tunnel-ingress-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cloudflare-tunnel-ingress-controller
+  template:
+    metadata:
+      labels:
+        app: cloudflare-tunnel-ingress-controller
+    spec:
+      volumes:
+        - name: cloudflare-api-token
+          secret:
+            secretName: cloudflare-api
+      containers:
+        - name: cloudflare-tunnel-ingress-controller
+          image: ghcr.io/cfgwdev/cloudflared-gateway-api:57f3707
+          command:
+            - cloudflare-tunnel-ingress-controller
+            - -v=1
+            - --cloudflare-api-token=$(CLOUDFLARE_API_TOKEN)
+            - --cloudflare-account-id=$(CLOUDFLARE_ACCOUNT_ID)
+            - --namespace=$(NAMESPACE)
+            - --cluster-domain=cluster.local
+            - --proxy-image=ghcr.io/cfgwdev/cfgw-proxy:57f3707
+          ports:
+            - name: health
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          env:
+            - name: CLOUDFLARED_REPLICA_COUNT
+              value: "1"
+            - name: CLOUDFLARED_IMAGE
+              value: "ghcr.io/strrl/cloudflared:2026.7.3-host-metrics.1"
+            - name: CLOUDFLARED_IMAGE_PULL_POLICY
+              value: "IfNotPresent"
+            - name: CLOUDFLARE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflare-api
+                  key: api-token
+            - name: CLOUDFLARE_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflare-api
+                  key: cloudflare-account-id
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+      imagePullSecrets:
+        - name: ghcr-pull
+      serviceAccountName: cloudflare-tunnel-ingress-controller
