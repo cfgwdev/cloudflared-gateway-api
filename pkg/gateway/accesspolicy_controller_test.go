@@ -739,7 +739,7 @@ func TestPoliciesAnyChangeFansOutToTheOthers(t *testing.T) {
 
 	keys := make([]string, 0, len(requests))
 	for _, request := range requests {
-		keys = append(keys, request.NamespacedName.String())
+		keys = append(keys, request.String())
 	}
 	require.ElementsMatch(t, []string{"apps/newer", "other/unrelated"}, keys,
 		"every other policy is re-run, the changed one excluded")
