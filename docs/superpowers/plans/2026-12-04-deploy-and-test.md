@@ -504,15 +504,24 @@ cannot detect because the include is non-empty.
 | Gateway / WARP selectors | A Gateway rule / WARP configuration to reference; also `raw`-only | Zero Trust → Gateway |
 | `emails`, `emailDomains`, `everyone`, `countries`, `ipRanges`, `authMethod` | Nothing beyond the two Access token scopes | — |
 
-Two consequences worth stating plainly:
+Three consequences worth stating plainly:
 
 - **Plan tier is an account question, not a controller one.** Posture checks,
-  Gateway rules, risk scoring, mTLS and Browser Isolation (`isolationRequired`)
-  are Zero Trust features whose availability depends on the account's plan. The
-  controller never checks the plan or the feature: if the dashboard does not offer
-  the feature — Browser Isolation is the clearest case, Cloudflare documents it as
-  requiring the add-on — the ID a spec needs simply does not exist, and the policy
-  fails or matches nobody. Settle that on the account before writing the spec.
+  Gateway rules, risk scoring and mTLS are Zero Trust features whose availability
+  depends on the account's plan. The controller never checks the plan or the
+  feature: if the dashboard does not offer the feature, the ID a spec needs simply
+  does not exist, and the policy fails or matches nobody. Settle that on the
+  account before writing the spec.
+- **Browser Isolation is plan-gated but not ID-carrying.** `isolationRequired` is a
+  plain boolean sent as `isolation_required` on each generated policy, not a
+  reference: there is no ID to obtain, nothing to resolve, and it cannot fail the
+  way a stale posture UID does. It is still plan-gated — Cloudflare documents
+  isolation as requiring the Browser Isolation add-on — but the failure has no
+  single shape: either Cloudflare accepts the policy and leaves the knob inert, or
+  it rejects the policy and the reconcile reports that API error. Nothing in the
+  CRD or the status tells you which, so verify by watching a session open in the
+  remote browser. Every other feature named in the bullet above takes an ID from
+  that table instead.
 - **Posture and certificate terms are silent when wrong.** A geo or email term is
   obviously wrong at the login page; a posture UID no enrolled device satisfies
   looks like a working policy that refuses everyone. Enroll one test device and
@@ -540,8 +549,12 @@ Two of those three leave the status untouched, so read the error string, not the
 conditions: a `build access policies` segment means the spec is at fault, and it
 is emitted before the tag list is touched, so a `raw` typo can never be a token
 problem; a `list access tags` / `list access applications` segment means the
-token. Status conditions appear only when admission already decided, and then
-they name the reason.
+token. Conditions appear only in the second row, and only after the API server
+accepted the object: the CRD has no validation rules and the controller has no
+webhook, so a lockout spec applies cleanly and is rejected afterwards by the
+controller's lockout invariant, which writes `InvalidRules` to the status. An
+apply that succeeded therefore says nothing about whether the spec admits anyone —
+read the status for that, and the log for the other two.
 
 `InvalidRules` now also catches the v2 shapes: a rule with only `require`, only
 `exclude`, every selector `false` or blank, or only `Deny` rules. `ServiceAuth`

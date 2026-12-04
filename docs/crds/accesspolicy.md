@@ -132,9 +132,14 @@ meant to stand in for a typed selector can be copied from this column:
 | `devicePostures` | `[]string` (integration UIDs) | `AccessGroupDevicePosture` — `{"device_posture":{"integration_uid":…}}` |
 | `validCertificate` | `*bool` | `AccessGroupCertificate` — `{"certificate":{}}` |
 | `certificateCommonNames` | `[]string` | `AccessGroupCertificateCommonName` — `{"common_name":{"common_name":…}}` |
-| `githubOrgs` | `[]GitHubOrgRef` (`org`, `team?`, `identityProviderId`) | `AccessGroupGitHub` — `{"github-organization":{…}}` |
+| `githubOrgs` | `[]GitHubOrgRef` (`org`, `team?`, `identityProviderId`) | `AccessGroupGitHub` — `{"github-organization":{"name":…,"team":…,"identity_provider_id":…}}` |
 | `accessGroups` | `[]string` (Cloudflare Access group IDs) | `AccessGroupAccessGroup` — `{"group":{"id":…}}` |
 | `raw` | `[]apiextensionsv1.JSON` | appended verbatim to the term list — see [raw](#raw-escape-hatch) |
+
+One caveat when copying the `githubOrgs` term by hand: `team` is `omitempty` in the
+library, so a rule that names no team sends only `name` and `identity_provider_id`
+— do not hand-build it with an empty `"team":""`, which is not the term the builder
+produces.
 
 Boolean selectors emit a term only when `true`; `false` and an absent field
 select nobody. String values are trimmed and a blank value is skipped. For the
@@ -201,6 +206,14 @@ and is never made public, and only deleting the AccessPolicy removes protection.
 `TargetNotFound`, `NoServedHostnames`, `Conflicted` (an older AccessPolicy owns a
 targeted hostname), `ForeignApplication` (another installation/tool owns the
 Cloudflare app).
+
+Every one of these is written by the controller **after the API server accepted
+the object**: the CRD carries no `x-kubernetes-validations` rules and this project
+ships no validating webhook, so a successful `kubectl apply` is not evidence that
+the policy admits anyone or will provision. `InvalidRules` in particular is the
+controller's own lockout invariant firing on a spec the API server took happily —
+no Cloudflare call is made for it, and an already-provisioned application keeps its
+previous policies. Read the status (and, for Cloudflare-side failures, the log).
 
 ## `raw` escape hatch
 
