@@ -420,7 +420,7 @@ kubectl -n demo get accesspolicy deny-all -o jsonpath='{range .status.conditions
 Expected:
 
 ```
-Accepted=False InvalidRules: no rule admits anyone; add an Allow or Bypass rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them
+Accepted=False InvalidRules: no rule admits anyone; add an Allow, Bypass or ServiceAuth rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them
 Programmed=False InvalidRules: no rule admits anyone
 ```
 
@@ -514,18 +514,42 @@ Three consequences worth stating plainly:
   account before writing the spec.
 - **Browser Isolation is plan-gated but not ID-carrying.** `isolationRequired` is a
   plain boolean sent as `isolation_required` on each generated policy, not a
-  reference: there is no ID to obtain, nothing to resolve, and it cannot fail the
-  way a stale posture UID does. It is still plan-gated — Cloudflare documents
-  isolation as requiring the Browser Isolation add-on — but the failure has no
-  single shape: either Cloudflare accepts the policy and leaves the knob inert, or
-  it rejects the policy and the reconcile reports that API error. Nothing in the
-  CRD or the status tells you which, so verify by watching a session open in the
-  remote browser. Every other feature named in the bullet above takes an ID from
-  that table instead.
+  reference: there is no ID to obtain, so there is nothing that can go stale. It is
+  still plan-gated — Cloudflare documents isolation as requiring the Browser
+  Isolation add-on — but the failure has no single shape: either Cloudflare accepts
+  the policy and leaves the knob inert, or it rejects the policy and the reconcile
+  reports that API error. Nothing in the CRD or the status tells you which, so
+  verify by watching a session open in the remote browser. Most of the other
+  features named in the bullet above take an ID from that table and fail the way a
+  stale reference does; two do not, because they carry a bare value rather than a
+  reference — `validCertificate` (`true`/`false`) and User Risk Score (a numeric
+  score) — and for those the failure is the silent no-match described below, not a
+  rejected ID.
 - **Posture and certificate terms are silent when wrong.** A geo or email term is
   obviously wrong at the login page; a posture UID no enrolled device satisfies
   looks like a working policy that refuses everyone. Enroll one test device and
   confirm it passes before rolling the term out.
+
+**Removing a knob does not clear it.** The application knobs (`cors`, the cookie
+and launcher booleans, `allowedIdPs`, the deny-page strings) are applied by an
+update that omits whatever the spec leaves unset, so Cloudflare keeps the value
+the application already holds. Editing a spec to drop `cors`, or to drop
+`allowedIdPs`, leaves the previous cross-origin policy or IdP list in place — an
+absent field is not a request to reset it. Booleans can be relaxed in place by
+setting them to `false`, and `cors: {}` sends an empty cross-origin object instead
+of omitting the field; `allowedIdPs` and `approvalGroups` are dropped when empty,
+so they cannot be cleared in place at all. For those, delete the AccessPolicy —
+teardown removes the application — and apply it again so a new application is
+created with only the knobs the spec now sets.
+
+**Policy-level knobs go on every policy, `deny` rules included.** `isolationRequired`,
+`purposeJustificationRequired`, `purposeJustificationPrompt`, `approvalRequired` and
+`approvalGroups` are properties of the Access policy, not of one rule, so the
+builder sets them on every policy the spec generates — a `Deny` policy carries them
+too. Whether Cloudflare accepts, for instance, `approval_required` on a `deny`
+policy is not visible from here; a spec that mixes a `deny` rule with one of those
+knobs may fail the whole policy rewrite. If you need both, keep the denying rule in
+a separate AccessPolicy.
 
 **Token scopes are unchanged by v2.** Still exactly **Account → Access: Apps and
 Policies → Edit** (create/update the application and replace its policies) and
@@ -542,7 +566,7 @@ they are told apart by where the error appears, not by re-reading the spec:
 | Failure | Where it appears | Signature | Was anything written? |
 |---|---|---|---|
 | Malformed `raw` term | controller **log/error only** — status conditions do not change | `ensure access application <hostname>: build access policies for <hostname>: access rule <i> require: raw term <n>: must be a non-empty JSON object` — the only `raw` rejection reachable in practice: `null`, `123`, `"x"`, `[]` and `{}` all parse, and each `raw` item is stored as a JSON value, so a syntax error cannot arrive through the API server | **No.** Policies are shaped before any Cloudflare call, so there is no `list access tags` / `create access application` line and the hostname keeps the policies it had |
-| Spec admits no one | **status** on the AccessPolicy | `Accepted=False InvalidRules` and `Programmed=False InvalidRules`, message `no rule admits anyone; add an Allow or Bypass rule that selects someone …` | No; an already-provisioned application keeps its previous policies |
+| Spec admits no one | **status** on the AccessPolicy | `Accepted=False InvalidRules` and `Programmed=False InvalidRules`, message `no rule admits anyone; add an Allow, Bypass or ServiceAuth rule that selects someone …` | No; an already-provisioned application keeps its previous policies |
 | Token scope missing | controller **log/error only**, no conditions at all | `ensure access application <hostname>: list access tags: … forbidden` (Tags absent, checked first) or `… list access applications: … forbidden` (Tags present, Apps absent), HTTP `403` | No application is attempted |
 
 Two of those three leave the status untouched, so read the error string, not the
@@ -550,16 +574,35 @@ conditions: a `build access policies` segment means the spec is at fault, and it
 is emitted before the tag list is touched, so a `raw` typo can never be a token
 problem; a `list access tags` / `list access applications` segment means the
 token. Conditions appear only in the second row, and only after the API server
-accepted the object: the CRD has no validation rules and the controller has no
-webhook, so a lockout spec applies cleanly and is rejected afterwards by the
-controller's lockout invariant, which writes `InvalidRules` to the status. An
-apply that succeeded therefore says nothing about whether the spec admits anyone —
-read the status for that, and the log for the other two.
+accepted the object: the CRD carries no cross-field validation rules (no
+`x-kubernetes-validations`) and the controller has no webhook, so a lockout spec
+applies cleanly — it satisfies every structural constraint the schema states — and
+is rejected afterwards by the controller's lockout invariant, which writes
+`InvalidRules` to the status. An apply that succeeded therefore says nothing about
+whether the spec admits anyone — read the status for that, and the log for the
+other two.
+
+**A fourth failure worth knowing: a rejected term leaves the hostname closed.**
+Several v2 selectors are *references* to something on the account — a posture
+integration UID, an Access group ID, a GitHub IdP ID, a login-method ID, an
+approval email-list UUID, a service-token client ID — and Cloudflare validates each
+one while the policies are being written. The rewrite deletes the application's
+current policies first and then creates the new ones one at a time, so a stale ID
+fails after the delete has already happened: `ensure access application
+<hostname>: create access policy "cfgw: allow 0": …` in the log, with the
+application left holding only the policies created before the failure — none, for
+the common one-rule spec. The hostname stays closed (every request is still
+redirected to the login page, then refused) until the reference is corrected and
+the spec re-applied. Nothing about this is visible in the status: no condition
+changes, and `Programmed` stays `True` from the last successful reconcile, so check
+the log rather than the conditions, and re-check the reference against the table
+above.
 
 `InvalidRules` now also catches the v2 shapes: a rule with only `require`, only
 `exclude`, every selector `false` or blank, or only `Deny` rules. `ServiceAuth`
-satisfies the invariant even though the message names only Allow and Bypass, so a
-service-token-only policy is accepted.
+satisfies the invariant too — it admits service tokens, not an end-user identity —
+so a service-token-only policy is accepted, and the message names it alongside
+Allow and Bypass.
 
 **Verify a v2 policy.** Against the route from Task 4 (hostname `echo.0xk3m.dev`
 here), replace the Step 4 policy with the worked example — staff of the domain AND

@@ -21,7 +21,7 @@ sweep.
 | `enableBindingCookie` | `*bool` | application | Bind the session cookie to the client connection. |
 | `httpOnlyCookieAttribute` | `*bool` | application | Hide the session cookie from page scripts. |
 | `sameSiteCookieAttribute` | `*string` | application | `strict`, `lax` or `none`. Sent only when set. |
-| `cors` | `*AccessCORS` | application | Cross-origin policy; nil sends nothing and leaves Access's own in place. |
+| `cors` | `*AccessCORS` | application | Cross-origin policy. Omitting it sends nothing; see [Removing a knob](#removing-a-knob). |
 | `customDenyMessage` | `*string` | application | Message on the Access deny page. Sent only when set. |
 | `customDenyURL` | `*string` | application | Send denied requests here instead of the deny page. Sent only when set. |
 | `appLauncherVisible` | `*bool` | application | List the app in the Access app launcher. |
@@ -38,20 +38,48 @@ every policy the spec generates (the Cloudflare API carries them per policy, so
 one value applies to all of them). Every knob is optional and additive; a spec
 that sets none behaves exactly as v1 did.
 
+The policy fields are not filtered by decision: a `Deny` rule's policy carries
+`isolationRequired`, `purposeJustificationRequired`, `purposeJustificationPrompt`,
+`approvalRequired` and `approvalGroups` just like an `Allow` one. A spec that pairs
+a `deny` rule with one of them may therefore be rejected when its policies are
+written.
+
 The pointer-typed booleans pass through instead of being dereferenced: for the
 cookie, interstitial, launcher and isolation knobs an explicit `false` and an
 absent field mean different things to Cloudflare. The three string knobs that the
 API takes as plain values (`sameSiteCookieAttribute`, `customDenyMessage`,
-`customDenyURL`) are sent only when set, so an absent field keeps Cloudflare's
-default.
+`customDenyURL`) are sent only when set.
+
+### Removing a knob
+
+Removing a knob from a spec that is already applied **does not clear it** on the
+existing Access application: an unset knob is dropped from the update payload, and
+Cloudflare leaves the value it already holds. A field missing from the spec is not
+a request to reset it to a default.
+
+To relax a knob on an existing hostname, set it explicitly or start over:
+
+- Booleans can be relaxed in place: an explicit `false` (`appLauncherVisible:
+  false`) is sent in the payload instead of being omitted, so the change reaches
+  Cloudflare.
+- `cors: {}` sends an empty cross-origin object rather than omitting the field, so
+  it is the one in-place way to drop the origins a previous spec allowed. Confirm
+  the result in the dashboard.
+- `allowedIdPs`, `approvalGroups` and the three plain-value strings lose an empty
+  value on the way out — the encoder drops an empty list, and `""` is omitted
+  exactly like an unset field — so setting one to `[]` or `""` does not reach
+  Cloudflare and the previous value stays. Delete the AccessPolicy (teardown
+  removes the application) and apply it again to get a new application carrying
+  only the knobs the spec now sets.
 
 ### AccessCORS
 
 The value of `cors`. Every field is a plain value rather than a pointer, and the
 builder forwards the object whole; the API payload omits empty values, so an
-unset field — and an explicit `false`, which is the same value — leaves
-Cloudflare's default in place instead of forcing it off. Leaving `cors` out
-entirely sends nothing and keeps Access's own cross-origin policy.
+unset field — and an explicit `false`, which is the same value — is not sent.
+Leaving `cors` out of a spec sends nothing at all, which on an application that
+already has a cross-origin policy leaves that policy in place — see
+[Removing a knob](#removing-a-knob).
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -145,9 +173,11 @@ Boolean selectors emit a term only when `true`; `false` and an absent field
 select nobody. String values are trimmed and a blank value is skipped. For the
 `[]string` fields, `MinLength=1` on the items already refuses an empty string at
 admission, which leaves only a whitespace-only value for that skip to catch.
-`authMethod` and `githubOrgs[].team` carry no `MinLength`, so for those two the
-builder's trim/skip is the only protection: an empty or blank value emits no term
-and therefore adds no condition.
+`authMethod` and `githubOrgs[].team` carry no `MinLength`, and they behave
+differently: a blank `authMethod` emits no term and so adds no condition, while a
+blank `team` still emits its `github-organization` term with `team` omitted —
+which widens that term to the whole organization, exactly as the caveat above
+says. Only a blank `org` drops the term.
 
 ```yaml
 # everyone in the org except contractors
@@ -193,9 +223,6 @@ a spec is rejected as `InvalidRules` unless **at least one rule** satisfies both
 `require` and `exclude` never count as admitting: they narrow an identity that was
 already admitted, so a rule that only requires conditions, or only excludes
 people, admits no one. Deny-only specs are rejected the same way.
-
-The status message names only "an Allow or Bypass rule", but `ServiceAuth` also
-satisfies the invariant — trust the rule above, not the wording.
 
 An invalid **edit** fails closed: the hostname keeps the policies it already had
 and is never made public, and only deleting the AccessPolicy removes protection.
