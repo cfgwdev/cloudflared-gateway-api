@@ -218,7 +218,7 @@ spec:
             secretName: cloudflare-api
       containers:
         - name: cfgw-gateway-controller
-          image: ghcr.io/cfgwdev/cfgw-gateway-controller:dev
+          image: ghcr.io/cfgwdev/cfgw-gateway-controller:d10810f
           command:
             - cfgw-gateway-controller
             - -v=1
