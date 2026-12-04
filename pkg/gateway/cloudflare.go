@@ -176,7 +176,51 @@ func (p *cloudflareProvisioner) SweepOrphanDNS(ctx context.Context, liveHostname
 	return cloudflarecontroller.DeleteManagedRecords(ctx, p.logger, p.cfClient, orphans)
 }
 
+// ensureAccessTags creates the ownership tags an Access application references,
+// because Cloudflare rejects an application whose tags were never created in the
+// account (API error 12130). No unit test can observe this: tests never reach the
+// network, so only a live run proves the tags exist before the application does.
+func (p *cloudflareProvisioner) ensureAccessTags(ctx context.Context) error {
+	present, err := p.accessTagNames(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, name := range AccessOwnershipTags() {
+		if present[name] {
+			continue
+		}
+		if _, err := p.cfClient.CreateAccessTag(ctx, cloudflare.AccountIdentifier(p.accountID), cloudflare.CreateAccessTagParams{Name: name}); err != nil {
+			// Two replicas can list together and both create, and Cloudflare
+			// rejects the loser as already existing. The tag exists either way,
+			// so only a create that leaves it missing is a real failure.
+			if names, checkErr := p.accessTagNames(ctx); checkErr == nil && names[name] {
+				continue
+			}
+			return errors.Wrapf(err, "create access tag %s", name)
+		}
+		p.logger.Info("created access tag", "tag", name)
+	}
+	return nil
+}
+
+func (p *cloudflareProvisioner) accessTagNames(ctx context.Context) (map[string]bool, error) {
+	tags, err := p.cfClient.ListAccessTags(ctx, cloudflare.AccountIdentifier(p.accountID), cloudflare.ListAccessTagsParams{})
+	if err != nil {
+		return nil, errors.Wrap(err, "list access tags")
+	}
+	names := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		names[tag.Name] = true
+	}
+	return names, nil
+}
+
 func (p *cloudflareProvisioner) EnsureAccessApp(ctx context.Context, hostname string, spec cfgwv1.AccessPolicySpec) error {
+	if err := p.ensureAccessTags(ctx); err != nil {
+		return err
+	}
+
 	existing, err := p.findAccessApp(ctx, hostname)
 	if err != nil {
 		return err
