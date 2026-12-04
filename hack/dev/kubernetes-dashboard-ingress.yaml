@@ -16,4 +16,4 @@ spec:
                 name: kubernetes-dashboard
                 port:
                   number: 80
-      host: dashboard.strrl.cloud
+      host: dashboard.example.com

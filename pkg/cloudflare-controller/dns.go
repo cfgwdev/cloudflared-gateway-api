@@ -43,9 +43,9 @@ type DNSOperationDelete struct {
 // syncDNSRecord syncs the DNS records for the exposures.
 // It creates, updates, and deletes the DNS records based on the exposures and the existing records.
 //
-// For each exposure hostname (e.g., 'dash.strrl.cloud'), it manages two records:
-// - CNAME: dash.strrl.cloud -> <tunnel-id>.cfargotunnel.com (proxied)
-// - TXT: _cfgw_managed.dash.strrl.cloud -> JSON content identifying the controller and tunnel
+// For each exposure hostname (e.g., 'dash.example.com'), it manages two records:
+// - CNAME: dash.example.com -> <tunnel-id>.cfargotunnel.com (proxied)
+// - TXT: _cfgw_managed.dash.example.com -> JSON content identifying the controller and tunnel
 //
 // The TXT record is used to identify records managed by this controller.
 // Deletion only occurs when a matching TXT record exists for the current tunnel.
@@ -241,7 +241,7 @@ func dnsRecordsContainsHostname(records []cloudflare.DNSRecord, hostname string)
 }
 
 // managedTXTRecordName returns the name of the ownership TXT record that tracks
-// the given hostname, e.g. "_cfgw_managed.dash.strrl.cloud".
+// the given hostname, e.g. "_cfgw_managed.dash.example.com".
 func managedTXTRecordName(hostname string) string {
 	return fmt.Sprintf("%s.%s", ManagedRecordTXTPrefix, hostname)
 }

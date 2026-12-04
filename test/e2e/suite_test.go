@@ -384,7 +384,7 @@ func helmUpgradeInstall(ctx context.Context, kubeconfigPath string, releaseName 
 	if repoRoot == "" {
 		return fmt.Errorf("repository root not resolved")
 	}
-	chartPath := filepath.Join(repoRoot, "helm", "cloudflare-tunnel-ingress-controller")
+	chartPath := filepath.Join(repoRoot, "helm", "cfgw-gateway-controller")
 	valuesPath, err := writeHelmValuesFile(values)
 	if err != nil {
 		return err

@@ -1,5 +1,5 @@
 // Dashboard for the managed cloudflared connectors: per hostname traffic
-// from the patched image (ghcr.io/strrl/cloudflared) plus tunnel wide
+// from the patched image (ghcr.io/cfgwdev/cloudflared-gateway-api) plus tunnel wide
 // request and error rates.
 local g = import '../lib/grafana.libsonnet';
 
