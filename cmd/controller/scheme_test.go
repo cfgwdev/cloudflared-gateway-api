@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 func TestSchemeRegistersControllerGroups(t *testing.T) {
@@ -19,6 +20,9 @@ func TestSchemeRegistersControllerGroups(t *testing.T) {
 	// objects the controllers depend on.
 	gvks := []schema.GroupVersionKind{
 		gatewayv1.SchemeGroupVersion.WithKind("GatewayClass"),
+		gatewayv1.SchemeGroupVersion.WithKind("Gateway"),
+		gatewayv1.SchemeGroupVersion.WithKind("HTTPRoute"),
+		gatewayv1beta1.SchemeGroupVersion.WithKind("ReferenceGrant"),
 		corev1.SchemeGroupVersion.WithKind("Secret"),
 		cfgwv1.GroupVersion.WithKind("GatewayClassConfig"),
 	}
