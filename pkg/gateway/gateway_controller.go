@@ -93,7 +93,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		controllerutil.RemoveFinalizer(gw, Finalizer)
 		if err := r.Update(ctx, gw); err != nil {
-			return ctrl.Result{}, err
+			// The cache can still hold this object after the API server removed
+			// it, in which case there is nothing left to release.
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		logger.V(1).Info("gateway released", "namespace", gw.Namespace, "name", gw.Name)
 		return ctrl.Result{}, nil
