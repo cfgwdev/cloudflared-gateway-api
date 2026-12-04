@@ -11,29 +11,149 @@ sweep.
 
 ## Spec
 
-| Field | Type | Notes |
-|-------|------|-------|
-| `targetRefs` | `[]LocalPolicyTargetReference` | **Required, ≥1.** HTTPRoutes in this namespace to protect. v1 targets `HTTPRoute` only. |
-| `rules` | `[]AccessRule` | **Required, ≥1.** Evaluated in order. At least one rule must admit someone (see invariant). |
-| `sessionDuration` | `*string` | Access session length; empty uses the controller default (`24h`). |
+| Field | Type | Layer | Notes |
+|-------|------|-------|-------|
+| `targetRefs` | `[]LocalPolicyTargetReference` | — | **Required, ≥1.** HTTPRoutes in this namespace to protect. v1 targets `HTTPRoute` only. |
+| `rules` | `[]AccessRule` | — | **Required, ≥1.** Evaluated in order. At least one rule must admit someone (see invariant). |
+| `sessionDuration` | `*string` | application | Access session length; empty uses the controller default (`24h`). |
+| `allowedIdPs` | `[]string` | application | Cloudflare Access IdP IDs the login page offers. Empty offers every IdP on the account. |
+| `autoRedirectToIdentity` | `*bool` | application | Skip the Access login page, go straight to the IdP. |
+| `enableBindingCookie` | `*bool` | application | Bind the session cookie to the client connection. |
+| `httpOnlyCookieAttribute` | `*bool` | application | Hide the session cookie from page scripts. |
+| `sameSiteCookieAttribute` | `*string` | application | `strict`, `lax` or `none`. Sent only when set. |
+| `cors` | `*AccessCORS` | application | Cross-origin policy; nil sends nothing and leaves Access's own in place. |
+| `customDenyMessage` | `*string` | application | Message on the Access deny page. Sent only when set. |
+| `customDenyURL` | `*string` | application | Send denied requests here instead of the deny page. Sent only when set. |
+| `appLauncherVisible` | `*bool` | application | List the app in the Access app launcher. |
+| `skipInterstitial` | `*bool` | application | Skip the "you are about to visit" interstitial. |
+| `isolationRequired` | `*bool` | policy | Browser isolation for every session. Copied onto each generated policy. |
+| `purposeJustificationRequired` | `*bool` | policy | Visitor must justify access. Copied onto each generated policy. |
+| `purposeJustificationPrompt` | `*string` | policy | The question asked. Copied onto each generated policy. |
+| `approvalRequired` | `*bool` | policy | An approver must sign off. Copied onto each generated policy. |
+| `approvalGroups` | `[]ApprovalGroup` | policy | Who can approve. Copied onto each generated policy. |
+
+**Layer** is where the knob acts, not a grouping of the YAML: *application* fields
+are sent on the Access application (once per hostname), *policy* fields are set on
+every policy the spec generates (the Cloudflare API carries them per policy, so
+one value applies to all of them). Every knob is optional and additive; a spec
+that sets none behaves exactly as v1 did.
+
+The pointer-typed booleans pass through instead of being dereferenced: for the
+cookie, interstitial, launcher and isolation knobs an explicit `false` and an
+absent field mean different things to Cloudflare. The three string knobs that the
+API takes as plain values (`sameSiteCookieAttribute`, `customDenyMessage`,
+`customDenyURL`) are sent only when set, so an absent field keeps Cloudflare's
+default.
 
 ### AccessRule
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `decision` | `Allow` \| `Deny` \| `Bypass` | Default `Allow`. (`Deny` = Cloudflare "Block".) |
-| `emails` | `[]string` | Include these addresses. |
-| `emailDomains` | `[]string` | Include addresses in these domains. |
-| `everyone` | `*bool` | `true` includes any identity. |
-| `serviceTokens` | `[]string` | Include these Access service-token client IDs. |
+| `decision` | `Allow` \| `Deny` \| `Bypass` \| `ServiceAuth` | Default `Allow`. See [Decisions](#decisions). |
+| `emails` | `[]string` | **v1 include shorthand.** Merged into the effective include. |
+| `emailDomains` | `[]string` | **v1 include shorthand.** Merged into the effective include. |
+| `everyone` | `*bool` | **v1 include shorthand.** `true` includes any identity. |
+| `serviceTokens` | `[]string` | **v1 include shorthand.** Access service-token client IDs. |
+| `include` | `*AccessSelectors` | Who the rule applies to, **OR**-ed. Merged with the flat fields above. |
+| `require` | `*AccessSelectors` | Narrowing conditions, **AND**-ed. Every term must also hold. |
+| `exclude` | `*AccessSelectors` | Identities to refuse, **NOT**-ed, even when the include selected them. |
 
-All selectors within a rule are OR'd (Cloudflare "Include"). Each admitting rule
-becomes one Access policy, in `rules` order.
+The three lists map one-to-one onto Cloudflare's `include`, `require` and
+`exclude` term lists. **One rule is one Access policy.** AND is *not* expanded
+into extra policies and neither is NOT: `require` becomes the policy's require
+list, `exclude` its exclude list, and Cloudflare evaluates them as
+`include AND (all requires) AND NOT (any exclude)`.
 
-> **Lockout safety:** a spec is rejected (`InvalidRules`) unless at least one rule
-> has an admitting decision (`Allow`/`Bypass`) *and* selects someone. An invalid
-> **edit** leaves any already-provisioned Access application in place — only
-> deleting the AccessPolicy removes protection.
+| List | Logic | On its own |
+|------|-------|------------|
+| `include` (+ v1 flat fields) | OR — any term admits | admits the named identities |
+| `require` | AND — every term must hold | **admits no one** |
+| `exclude` | NOT — any term refuses | **admits no one** |
+
+A rule whose effective include selects nobody emits no policy at all (Cloudflare
+rejects an empty include). That cannot leave a hostname unprotected, because
+[the invariant](#lockout-safety) already rejects a spec whose every rule is
+selector-less.
+
+### AccessSelectors
+
+One reusable type, used by `include`, `require` and `exclude` alike. Every field
+is optional and an empty struct selects nobody. Each typed field maps to one
+`AccessGroup*` selector in the Cloudflare Access API:
+
+| Field | Type | Maps to (`cloudflare-go` v0.119) |
+|-------|------|----------------------------------|
+| `emails` | `[]string` | `AccessGroupEmail` — `{"email":{"email":…}}` |
+| `emailDomains` | `[]string` | `AccessGroupEmailDomain` — `{"email_domain":{"domain":…}}` |
+| `everyone` | `*bool` | `AccessGroupEveryone` — `{"everyone":{}}` |
+| `serviceTokens` | `[]string` (client IDs) | `AccessGroupServiceToken` — `{"service_token":{"id":…}}` |
+| `anyValidServiceToken` | `*bool` | `AccessGroupAnyValidServiceToken` |
+| `ipRanges` | `[]string` (CIDR) | `AccessGroupIP` — `{"ip":{"ip":…}}` |
+| `countries` | `[]string` (ISO-3166-1 alpha-2) | `AccessGroupGeo` — `{"geo":{"country_code":…}}` |
+| `loginMethods` | `[]string` (IdP IDs) | `AccessGroupLoginMethod` — `{"login_method":{"id":…}}` |
+| `authMethod` | `*string` (e.g. `mfa`) | `AccessGroupAuthMethod` — `{"auth_method":{"auth_method":…}}` |
+| `devicePostures` | `[]string` (integration UIDs) | `AccessGroupDevicePosture` — `{"device_posture":{"integration_uid":…}}` |
+| `validCertificate` | `*bool` | `AccessGroupCertificate` — `{"certificate":{}}` |
+| `certificateCommonNames` | `[]string` | `AccessGroupCertificateCommonName` — `{"common_name":{"common_name":…}}` |
+| `githubOrgs` | `[]GitHubOrgRef` (`org`, `team?`, `identityProviderId`) | `AccessGroupGitHub` — `{"github-organization":{…}}` |
+| `accessGroups` | `[]string` (Cloudflare Access group IDs) | `AccessGroupAccessGroup` — `{"group":{"id":…}}` |
+| `raw` | `[]apiextensionsv1.JSON` | appended verbatim to the term list — see [raw](#raw-escape-hatch) |
+
+Boolean selectors emit a term only when `true`; `false` and an absent field
+select nobody. String values are trimmed and a blank value is skipped — the
+schema's `MinLength=1` already refuses the empty one at admission, and a value
+that slipped past it must not be sent either.
+
+```yaml
+# everyone in the org except contractors
+- decision: Allow
+  include: {everyone: true}
+  exclude: {emails: ["contractor@acme.com"]}
+```
+
+### Effective include and the v1 flat fields
+
+The four v1 rule fields (`emails`, `emailDomains`, `everyone`, `serviceTokens`)
+still work and are never removed in `v1alpha1`. They are **include shorthand**:
+the rule's *effective include* is the flat fields ∪ `include.*`, and both the
+lockout invariant and the builder read that one merged value, so a rule can never
+pass admission and then compile into a policy with no include term. `include` is
+the preferred spelling for new policies.
+
+Merged terms keep a deterministic order — flat values first, in field order. A
+value named by both a flat field and `include` collapses into one term; a value
+duplicated inside a single field is still sent twice, which is the bytes a v1-only
+spec has always sent.
+
+## Decisions
+
+| Decision | Cloudflare term-list decision | Meaning |
+|----------|-------------------------------|---------|
+| `Allow` (default) | `allow` | Admit the matched identities, subject to Access. |
+| `Deny` | `deny` | Reject them. The Cloudflare UI calls this *Block*. |
+| `Bypass` | `bypass` | Let them through with no login. |
+| `ServiceAuth` | `non_identity` | Admit the matched **service tokens** without an end-user identity. Pair it with `serviceTokens` or `anyValidServiceToken` in the include. |
+
+An unset `decision` is the CRD default `Allow`.
+
+## Lockout safety
+
+An Access application whose policies admit no one is a lockout, not a policy, so
+a spec is rejected as `InvalidRules` unless **at least one rule** satisfies both:
+
+- its decision admits — `Allow`, `Bypass` or `ServiceAuth` (an unset decision
+  counts, since the CRD defaults it to `Allow`); and
+- its **effective include** selects at least one identity.
+
+`require` and `exclude` never count as admitting: they narrow an identity that was
+already admitted, so a rule that only requires conditions, or only excludes
+people, admits no one. Deny-only specs are rejected the same way.
+
+The status message names only "an Allow or Bypass rule", but `ServiceAuth` also
+satisfies the invariant — trust the rule above, not the wording.
+
+An invalid **edit** fails closed: the hostname keeps the policies it already had
+and is never made public, and only deleting the AccessPolicy removes protection.
 
 ## Status conditions
 
@@ -42,7 +162,43 @@ becomes one Access policy, in `rules` order.
 targeted hostname), `ForeignApplication` (another installation/tool owns the
 Cloudflare app).
 
+## `raw` escape hatch
+
+`raw` is for selector dimensions Cloudflare supports but this API does not model
+yet. In cloudflare-go v0.119 four of them have no typed `AccessGroup*` struct, so
+they are reachable only through `raw`: **WARP**, **Gateway**, **OIDC claim** and
+**User Risk Score**. IdP-group selectors other than GitHub (Okta, Azure, GSuite,
+generic SAML) have typed structs upstream but no CRD field yet; they also go
+through `raw` for now.
+
+Each entry must be a **non-empty JSON object** and is appended verbatim to the
+term list, e.g. `{"gateway":{"id":"<gateway-rule-id>"}}`. Numbers keep their
+literal text, so a large value is not rewritten by a float round-trip.
+
+```yaml
+- decision: Allow
+  include:
+    emailDomains: ["acme.com"]
+  require:
+    raw:
+      - {"gateway": {"id": "<gateway-rule-id>"}}
+```
+
+A `raw` entry that is unparseable, empty, `null`, a scalar or an array **fails the
+reconcile**; it is never silently dropped. The policies are shaped before anything
+is written to Cloudflare, so a bad term leaves the hostname on the policies it
+already had. Admission is looser than the builder: any non-blank entry counts as a
+selector, so `raw: [{}]` passes the invariant and then fails at the builder — by
+design, because a term Cloudflare rejects would otherwise take the whole policy
+rewrite down after the previous policies were deleted.
+
+`raw` is **advanced and unstable**: it is the untyped pass-through, it is not
+validated against Cloudflare's schema here, and the shape of the object is
+whatever the Cloudflare API accepts.
+
 ## Example
+
+### v1 (still valid)
 
 ```yaml
 apiVersion: cfgw.dev/v1alpha1
@@ -61,16 +217,41 @@ spec:
       emailDomains: ["example.com"]
 ```
 
+### v2: staff of acme.com AND in VN AND on a managed device
+
+One rule becomes one Access policy: an include list of one email domain, a require
+list of two terms.
+
+```yaml
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: protect-internal
+  namespace: apps
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: internal
+  allowedIdPs: ["<idp-id>"]
+  enableBindingCookie: true
+  rules:
+    - decision: Allow
+      include:
+        emailDomains: ["acme.com"]
+      require:
+        countries: ["VN"]
+        devicePostures: ["<posture-integration-uid>"]
+```
+
+Cloudflare ends up with **one** policy whose `include` is
+`[{"email_domain":{"domain":"acme.com"}}]` and whose `require` is
+`[{"geo":{"country_code":"VN"}},{"device_posture":{"integration_uid":"…"}}]`.
+The posture integration UID is not something the controller can create — see the
+deploy runbook's Access v2 section.
+
 ## Token scope
 
-Cloudflare API token needs **Account → Access: Apps and Policies → Edit** (in
-addition to the tunnel/DNS scopes).
-
-## Planned (not yet shipped)
-
-A richer rule model (Require/AND, Exclude/NOT, and selectors for country, IP,
-device posture, IdP group, mTLS, login/MFA method, service auth) plus
-application/session knobs is designed in
-`docs/superpowers/specs/2026-12-04-access-rule-model-v2-design.md` and planned in
-`docs/superpowers/plans/2026-12-04-access-rule-model-v2.md`. All additive to
-`v1alpha1`.
+Cloudflare API token needs **Account → Access: Apps and Policies → Edit** and
+**Account → Access: Tags → Edit** (in addition to the tunnel/DNS scopes). The
+token belongs in a Kubernetes Secret, never in a manifest or a flag default.
