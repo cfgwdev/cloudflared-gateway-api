@@ -66,13 +66,32 @@ func TestAccessSelectorsSerializeAsCloudflareExpects(t *testing.T) {
 		string(raw))
 }
 
-func TestAccessEveryoneFalseSelectsNoOne(t *testing.T) {
+// Cloudflare rejects a policy whose include is empty, so a selector-less rule
+// must not reach the API: creating it would fail after the previous policies
+// were already deleted, leaving the hostname closed until someone edits the spec.
+func TestAccessSelectorlessRulesEmitNoPolicy(t *testing.T) {
+	for name, rule := range map[string]cfgwv1.AccessRule{
+		"everyone-false": {Decision: cfgwv1.AccessDecisionAllow, Everyone: ptr.To(false)},
+		"no-selectors":   {Decision: cfgwv1.AccessDecisionAllow},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{rule}})
+
+			require.Empty(t, pols)
+		})
+	}
+}
+
+func TestAccessSelectorlessRuleIsDroppedAmongValidRules(t *testing.T) {
 	pols := buildAccessPolicies(cfgwv1.AccessPolicySpec{Rules: []cfgwv1.AccessRule{
+		{Decision: cfgwv1.AccessDecisionAllow, Emails: []string{"a@x.io"}},
 		{Decision: cfgwv1.AccessDecisionAllow, Everyone: ptr.To(false)},
 	}})
 
 	require.Len(t, pols, 1)
-	require.Empty(t, pols[0].Include)
+	require.Equal(t, "cfgw: allow 0", pols[0].Name)
+	require.Equal(t, 1, pols[0].Precedence)
+	require.Len(t, pols[0].Include, 1)
 }
 
 // A reconciler replays the same spec on every event, so the names and

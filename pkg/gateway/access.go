@@ -49,18 +49,25 @@ func buildAccessApp(hostname string, spec cfgwv1.AccessPolicySpec) cloudflare.Cr
 	}
 }
 
-// buildAccessPolicies shapes one Access policy per rule, in the order Access
-// evaluates them. Names and precedence derive only from the rule index, so
+// buildAccessPolicies shapes one Access policy per rule that selects somebody, in
+// the order Access evaluates them. A rule selecting nobody emits no policy,
+// because Cloudflare rejects an empty include; dropping it cannot leave the
+// application unprotected, since HasRule already rejects a spec whose every rule
+// is selector-less. Names and precedence derive only from the rule index, so
 // replaying the same spec yields the same picture in the Cloudflare dashboard.
 func buildAccessPolicies(spec cfgwv1.AccessPolicySpec) []cloudflare.CreateAccessPolicyParams {
 	policies := make([]cloudflare.CreateAccessPolicyParams, 0, len(spec.Rules))
 	for index, rule := range spec.Rules {
+		include := accessInclude(rule)
+		if len(include) == 0 {
+			continue
+		}
 		decision := accessDecision(rule.Decision)
 		policies = append(policies, cloudflare.CreateAccessPolicyParams{
 			Decision:   decision,
 			Name:       "cfgw: " + decision + " " + strconv.Itoa(index),
 			Precedence: index + 1,
-			Include:    accessInclude(rule),
+			Include:    include,
 		})
 	}
 	return policies
@@ -82,7 +89,8 @@ func accessDecision(decision cfgwv1.AccessRuleDecision) string {
 
 // accessInclude turns a rule's selectors into Access include terms, which are
 // ORed: a request matching any one of them satisfies the rule. A rule with no
-// selector yields no terms, so the policy admits no one.
+// selector yields no terms, which buildAccessPolicies treats as a rule to drop
+// rather than a policy Cloudflare would reject.
 func accessInclude(rule cfgwv1.AccessRule) []interface{} {
 	include := make([]interface{}, 0, len(rule.Emails)+len(rule.EmailDomains)+len(rule.ServiceTokens)+1)
 	for _, email := range rule.Emails {
