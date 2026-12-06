@@ -1,0 +1,31 @@
+# Application-level knobs. Removing one does not clear it on an existing app:
+# unset fields are omitted from the update, so Cloudflare keeps the old value.
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: application-knobs
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  sessionDuration: "8h"
+  allowedIdPs: ["<idp-id>"]
+  autoRedirectToIdentity: true
+  enableBindingCookie: true
+  httpOnlyCookieAttribute: true
+  sameSiteCookieAttribute: "strict"
+  cors:
+    allowedMethods: ["GET", "POST"]
+    allowedOrigins: ["https://acme.com"]
+    allowCredentials: true
+    maxAge: 3600
+  customDenyMessage: "Ask #it-access in Slack for access to this tool."
+  customDenyURL: "https://acme.com/access-request"
+  appLauncherVisible: true
+  skipInterstitial: false
+  rules:
+    - decision: Allow
+      include:
+        emailDomains: ["acme.com"]

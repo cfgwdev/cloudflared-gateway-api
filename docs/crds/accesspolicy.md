@@ -335,6 +335,37 @@ Cloudflare ends up with **one** policy whose `include` is
 The posture integration UID is not something the controller can create — see the
 deploy runbook's Access v2 section.
 
+## Runnable examples
+
+[`hack/dev/accesspolicy/`](../../hack/dev/accesspolicy/) holds one manifest per
+capability — v1 shorthand, `require`/AND, `exclude`/NOT, `ServiceAuth`, `raw`,
+application knobs, policy knobs, mTLS/network — all targeting the `demo/echo`
+HTTPRoute from [`hack/dev/scenarios/`](../../hack/dev/scenarios/). Apply them one
+at a time: a second AccessPolicy targeting a hostname an older one claims is
+reported `Conflicted` and leaves that hostname to its owner.
+
+## Not supported (yet)
+
+These are deliberate gaps, not bugs. Each needs a separate change, and none can be
+worked around from an `AccessPolicy`:
+
+- **Path-scoped protection** (gating `/admin` differently from `/`) — one Access
+  application per served hostname, whatever the HTTPRoute's path matches are.
+- **Reusable Access groups as a managed resource** — `accessGroups` *references* a
+  Cloudflare group ID. Creating, updating and sweeping those groups is not
+  modelled, so a group must exist in the account before a spec names it.
+- **Service-token lifecycle** — `serviceTokens` references client IDs. The
+  controller does not create, rotate or revoke tokens.
+- **Typed selectors for most IdPs** — GitHub has a typed field (`githubOrgs`);
+  Okta, Azure AD, GSuite and generic SAML group selectors have no CRD field and go
+  through `raw`, even though cloudflare-go carries structs for them.
+- **Clearing an application-level knob in place** — see
+  [Removing a knob](#removing-a-knob): unset fields are omitted from the update, so
+  a removed knob keeps its previous value until the application is recreated.
+- **Atomic policy replacement** — policies are deleted and recreated per
+  reconcile, so a spec that fails halfway leaves a partial policy set. It fails
+  closed, never open.
+
 ## Token scope
 
 Cloudflare API token needs **Account → Access: Apps and Policies → Edit** and

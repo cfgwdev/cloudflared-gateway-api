@@ -663,6 +663,14 @@ rule and expect the policy to gain an *Exclude* list while remaining a single
 policy. `hack/dev/smoke-access.sh <hostname> <namespace>` still covers the
 read-only half — the conditions and the `302` — for any v2 policy.
 
+[`hack/dev/accesspolicy/`](../../../hack/dev/accesspolicy/) carries one runnable
+manifest per capability — v1 shorthand, require/AND, exclude/NOT, ServiceAuth,
+`raw`, application knobs, policy knobs, mTLS/network — all targeting this
+runbook's `demo/echo` HTTPRoute. Apply them one at a time: a second AccessPolicy
+targeting a hostname an older one claims is reported `Conflicted` and leaves that
+hostname to its owner. What the rule model cannot do yet is listed under "Not
+supported (yet)" in [`docs/crds/accesspolicy.md`](../../crds/accesspolicy.md).
+
 ---
 
 ## Notes

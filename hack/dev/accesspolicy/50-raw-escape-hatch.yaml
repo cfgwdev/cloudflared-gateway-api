@@ -1,0 +1,25 @@
+# raw appends Cloudflare-shaped terms verbatim. Wire shapes are in
+# ../../docs/crds/accesspolicy.md; entries must be non-empty JSON objects.
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: raw-selectors
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      include:
+        emailDomains: ["acme.com"]
+      require:
+        raw:
+          - gateway:
+              id: "<gateway-rule-id>"
+      exclude:
+        raw:
+          - okta:
+              name: contractors
+              identity_provider_id: "<idp-id>"
