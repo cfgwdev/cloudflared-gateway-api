@@ -108,7 +108,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// path, and the finalizer is neither added nor dropped here.
 		return ctrl.Result{}, r.setStatus(ctx, policy,
 			accessCondition(policy, accessConditionAccepted, metav1.ConditionFalse, AccessReasonInvalidRules,
-				"no rule admits anyone; add an Allow or Bypass rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them"),
+				"no rule admits anyone; add an Allow, Bypass or ServiceAuth rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them"),
 			accessCondition(policy, accessConditionProgrammed, metav1.ConditionFalse, AccessReasonInvalidRules,
 				"no rule admits anyone"),
 		)

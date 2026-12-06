@@ -1,0 +1,18 @@
+# exclude is NOT: everyone in acme.com except the contractor subdomain.
+# An exclude-only spec would admit nobody and is rejected as InvalidRules.
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: everyone-except-contractors
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      include:
+        emailDomains: ["acme.com"]
+      exclude:
+        emailDomains: ["contractors.acme.com"]

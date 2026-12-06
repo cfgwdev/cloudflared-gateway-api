@@ -420,7 +420,7 @@ kubectl -n demo get accesspolicy deny-all -o jsonpath='{range .status.conditions
 Expected:
 
 ```
-Accepted=False InvalidRules: no rule admits anyone; add an Allow or Bypass rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them
+Accepted=False InvalidRules: no rule admits anyone; add an Allow, Bypass or ServiceAuth rule that selects someone — the previously provisioned Access applications are left in place, and deleting the policy removes them
 Programmed=False InvalidRules: no rule admits anyone
 ```
 
@@ -476,6 +476,200 @@ Two findings that cost time on that run and are not visible from the source alon
 
 - **The proxy image has to be pullable by the cluster, not just by your machine.** The per-Gateway proxy Deployment is built without `imagePullSecrets` (`pkg/gateway/proxy.go`), and only the controller Deployment carries one (`hack/dev/deployment.gateway.yaml`). Point `--proxy-image` at a private registry and the proxy pod sits in `ErrImagePull` / `ImagePullBackOff` with `failed to authorize: failed to fetch anonymous token ... 401 Unauthorized`, while the hostname answers `502` because the connector has no proxied backend. Workaround for a dev install, until the proxy learns to carry a secret: copy the registry pull secret into the Gateway's namespace, add it to `imagePullSecrets` on the per-Gateway ServiceAccount so the pods inherit it, and delete the stuck pod to let the Deployment recreate it. This is a known gap, not a misconfiguration to hunt.
 - **Access ownership tags are account-level and outlive the application.** `EnsureAccessApp` lists the account's Access tags and creates `cfgw-managed` and `cfgw-cluster-<id>` before it creates the app, because Cloudflare rejects a create whose tags do not exist yet (`12130`). So teardown removes the application but leaves the two tags behind with `app_count` 0; that is intended — the next policy reuses them — but "nothing left in Cloudflare" holds for tunnels, DNS and applications, not for these tags. It is also why the token needs the tags scope before any application exists (see Prerequisites).
+
+### v2 rule model: prerequisites, failure signatures, one verification
+
+The v2 rule model (`include`/`require`/`exclude`, `ServiceAuth`, the selector
+dimensions and the app/policy knobs) is documented field by field in
+[`docs/crds/accesspolicy.md`](../../crds/accesspolicy.md). What follows is only
+the operational part: what must already exist before a spec can use a selector,
+how each failure looks, and one end-to-end check.
+
+**Admin prerequisites the controller cannot create.** Every selector is a
+*reference* to something on the account. A spec naming an ID that does not exist
+is accepted by the API server and then fails at Cloudflare, or — worse for
+posture and certificate terms — matches nobody, which the lockout invariant
+cannot detect because the include is non-empty.
+
+| Selector / knob | What must exist first | Where it comes from |
+|---|---|---|
+| `devicePostures` | A device posture **integration UID**: WARP enrolled on the fleet **and** a posture check producing that integration | Zero Trust → Reusable components → Posture checks |
+| `validCertificate`, `certificateCommonNames` | A **root CA uploaded to the account *and* associated with the protected hostname(s)** — Access only matches the FQDNs a root CA is associated with, so an upload alone silently denies everyone — plus the client certificates that CA issues | Zero Trust → Access controls → Service credentials → Mutual TLS → **Associated hostnames** |
+| `accessGroups` | An existing **Cloudflare Access rule-group ID**. v2 references groups; it does not manage their lifecycle | Zero Trust → Access controls → Policies → **Rule groups** tab |
+| `githubOrgs` | A **GitHub IdP connection**; `identityProviderId` is that connection's ID, and `org`/`team` must be visible to it | Zero Trust → Integrations → Identity providers |
+| `loginMethods`, `allowedIdPs` | **IdP connection IDs** from the same list | Zero Trust → Integrations → Identity providers |
+| `serviceTokens`, `anyValidServiceToken` | Service tokens already created; v2 references them by **client ID** and does not create or rotate them | Zero Trust → Access controls → Service credentials → Service Tokens |
+| `approvalGroups[].emailListUUID` | An existing Access **email list**, or use `emailAddresses` instead | Zero Trust → Reusable components → Lists |
+| User Risk Score | **Risk scoring enabled** on the account; no typed struct in cloudflare-go v0.119, so it is reachable only through `raw` | Zero Trust → Teams & Resources → Users → Risk score |
+| Gateway / WARP selectors | A Gateway rule / WARP configuration to reference; also `raw`-only | Zero Trust → Gateway |
+| `emails`, `emailDomains`, `everyone`, `countries`, `ipRanges`, `authMethod` | Nothing beyond the two Access token scopes | — |
+
+Three consequences worth stating plainly:
+
+- **Plan tier is an account question, not a controller one.** Posture checks,
+  Gateway rules, risk scoring and mTLS are Zero Trust features whose availability
+  depends on the account's plan. The controller never checks the plan or the
+  feature: if the dashboard does not offer the feature, the ID a spec needs simply
+  does not exist, and the policy fails or matches nobody. Settle that on the
+  account before writing the spec.
+- **Browser Isolation is plan-gated but not ID-carrying.** `isolationRequired` is a
+  plain boolean sent as `isolation_required` on each generated policy, not a
+  reference: there is no ID to obtain, so there is nothing that can go stale. It is
+  still plan-gated — Cloudflare documents isolation as requiring the Browser
+  Isolation add-on — but the failure has no single shape: either Cloudflare accepts
+  the policy and leaves the knob inert, or it rejects the policy and the reconcile
+  reports that API error. Nothing in the CRD or the status tells you which, so
+  verify by watching a session open in the remote browser. Most of the other
+  features named in the bullet above take an ID from that table and fail the way a
+  stale reference does; two do not, because they carry a bare value rather than a
+  reference — `validCertificate` (`true`/`false`) and User Risk Score (a numeric
+  score) — and for those the failure is the silent no-match described below, not a
+  rejected ID.
+- **Posture and certificate terms are silent when wrong.** A geo or email term is
+  obviously wrong at the login page; a posture UID no enrolled device satisfies
+  looks like a working policy that refuses everyone. Enroll one test device and
+  confirm it passes before rolling the term out.
+
+**Removing a knob does not clear it.** The application knobs (`cors`, the cookie
+and launcher booleans, `allowedIdPs`, the deny-page strings) are applied by an
+update that omits whatever the spec leaves unset, so Cloudflare keeps the value
+the application already holds. Editing a spec to drop `cors`, or to drop
+`allowedIdPs`, leaves the previous cross-origin policy or IdP list in place — an
+absent field is not a request to reset it. Booleans can be relaxed in place by
+setting them to `false`, and `cors: {}` sends an empty cross-origin object instead
+of omitting the field; `allowedIdPs` and the deny-page strings are dropped when
+empty, so they cannot be cleared in place at all. For those, delete the
+AccessPolicy — teardown removes the application — and apply it again so a new
+application is created with only the knobs the spec now sets.
+
+**Policy-level knobs go on every policy, `deny` rules included.** `isolationRequired`,
+`purposeJustificationRequired`, `purposeJustificationPrompt`, `approvalRequired` and
+`approvalGroups` are properties of the Access policy, not of one rule, so the
+builder sets them on every policy the spec generates — a `Deny` policy carries them
+too. They also converge: policies are replaced on every reconcile rather than
+updated, so removing one from the spec clears it from the new policies without any
+teardown. Whether Cloudflare accepts, for instance, `approval_required` on a `deny`
+policy is not visible from here; a spec that mixes a `deny` rule with one of those
+knobs may fail the whole policy rewrite. If you need both, keep the denying rule in
+a separate AccessPolicy.
+
+**Token scopes are unchanged by v2.** Still exactly **Account → Access: Apps and
+Policies → Edit** (create/update the application and replace its policies) and
+**Account → Access: Tags → Edit** (list and create the ownership tags). v2 adds
+no scope: `include`/`require`/`exclude` and every knob travel in the same
+application and policy payloads v1 already used, and the CRD is still
+`cfgw.dev/v1alpha1` `accesspolicies`, so the RBAC in Task 2 Step 2 needs no change
+either. The token still lives **only** in the Kubernetes Secret from Task 2 —
+never in a committed manifest, an argument, or a flag default.
+
+**Telling the three failures apart.** They are all "the policy does not work", and
+they are told apart by where the error appears, not by re-reading the spec:
+
+| Failure | Where it appears | Signature | Was anything written? |
+|---|---|---|---|
+| Malformed `raw` term | controller **log/error only** — status conditions do not change | `ensure access application <hostname>: build access policies for <hostname>: access rule <i> require: raw term <n>: must be a non-empty JSON object` — the only `raw` rejection reachable in practice: `null`, `123`, `"x"`, `[]` and `{}` all parse, and each `raw` item is stored as a JSON value, so a syntax error cannot arrive through the API server | **No.** Policies are shaped before any Cloudflare call, so there is no `list access tags` / `create access application` line and the hostname keeps the policies it had |
+| Spec admits no one | **status** on the AccessPolicy | `Accepted=False InvalidRules` and `Programmed=False InvalidRules`, message `no rule admits anyone; add an Allow, Bypass or ServiceAuth rule that selects someone …` | No; an already-provisioned application keeps its previous policies |
+| Token scope missing | controller **log/error only**, no conditions at all | `ensure access application <hostname>: list access tags: … forbidden` (Tags absent, checked first) or `… list access applications: … forbidden` (Tags present, Apps absent), HTTP `403` | No application is attempted |
+
+Two of those three leave the status untouched, so read the error string, not the
+conditions: a `build access policies` segment means the spec is at fault, and it
+is emitted before the tag list is touched, so a `raw` typo can never be a token
+problem; a `list access tags` / `list access applications` segment means the
+token. Conditions appear only in the second row, and only after the API server
+accepted the object: the CRD carries no cross-field validation rules (no
+`x-kubernetes-validations`) and the controller has no webhook, so a lockout spec
+applies cleanly — it satisfies every structural constraint the schema states — and
+is rejected afterwards by the controller's lockout invariant, which writes
+`InvalidRules` to the status. An apply that succeeded therefore says nothing about
+whether the spec admits anyone — read the status for that, and the log for the
+other two.
+
+**A fourth failure worth knowing: a rejected term leaves the hostname closed.**
+Several v2 selectors are *references* to something on the account — a posture
+integration UID, an Access group ID, a GitHub IdP ID, a login-method ID, an
+approval email-list UUID, a service-token client ID — and Cloudflare validates each
+one while the policies are being written. The rewrite deletes the application's
+current policies first and then creates the new ones one at a time, so a stale ID
+fails after the delete has already happened: `ensure access application
+<hostname>: create access policy "cfgw: allow 0": …` in the log, with the
+application left holding only the policies created before the failure — none, for
+the common one-rule spec. The hostname stays closed (every request is still
+redirected to the login page, then refused) until the reference is corrected and
+the spec re-applied. Nothing about this is visible in the status: no condition
+changes, and `Programmed` stays `True` from the last successful reconcile, so check
+the log rather than the conditions, and re-check the reference against the table
+above.
+
+`InvalidRules` now also catches the v2 shapes: a rule with only `require`, only
+`exclude`, every selector `false` or blank, or only `Deny` rules. `ServiceAuth`
+satisfies the invariant too — it admits service tokens, not an end-user identity —
+so a service-token-only policy is accepted, and the message names it alongside
+Allow and Bypass.
+
+**Verify a v2 policy.** Against the route from Task 4 (hostname `echo.0xk3m.dev`
+here), replace the Step 4 policy with the worked example — staff of the domain AND
+in one country AND on a managed device. **Substitute your own values**: `VN` is
+the author's country and `<posture-integration-uid>` is a placeholder for the
+integration you created above; leave either as-is and the policy will admit nobody
+or fewer people than you meant:
+
+```bash
+kubectl -n demo apply -f - <<'YAML'
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: echo
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      include:
+        emailDomains: ["0xk3m.dev"]
+      require:
+        countries: ["VN"]
+        devicePostures: ["<posture-integration-uid>"]
+YAML
+
+kubectl -n demo get accesspolicy echo -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+curl -sS -o /dev/null -D - https://echo.0xk3m.dev/ | grep -iE '^(HTTP|location)'
+```
+
+Expected: `Accepted=True Programmed` and `Programmed=True Programmed`. Those two
+prove the spec compiled and was written; they say nothing about who gets in, and
+**neither does the `302`**. Any hostname that already has an Access application
+redirects to `/cdn-cgi/access/login/...` whether its policies admit your address
+or admit nobody, because the policy is evaluated after you authenticate — a
+require term no identity satisfies looks identical from the outside. A request
+alone cannot tell "admits staff" from "admits nobody".
+
+Confirm the **shape** in the dashboard; that is the discriminating check, because
+AND and NOT are only visible there: Zero Trust → Access controls → Applications →
+`cfgw: echo.0xk3m.dev` → Policies shows **one** policy, `cfgw: allow 0`, precedence
+`1`. Edit it: *Include* holds one `email_domain` term, *Require* holds a `geo` term
+and a `device_posture` term — that is the difference the `302` cannot show. Then
+prove the outcome with one real login from an admitted identity: a browser that
+satisfies the terms reaches the application, and an admitted address from outside
+the country you named reaches the deny page instead, because the require list is
+AND-ed onto the include. One rule is one policy — three rules show three policies,
+never a cartesian expansion — and a rule whose effective include is empty produces
+no policy at all, so its precedence number is absent from the sequence.
+
+To check an `exclude`, add `exclude: {emails: ["someone@0xk3m.dev"]}` to the same
+rule and expect the policy to gain an *Exclude* list while remaining a single
+policy. `hack/dev/smoke-access.sh <hostname> <namespace>` still covers the
+read-only half — the conditions and the `302` — for any v2 policy.
+
+[`hack/dev/accesspolicy/`](../../../hack/dev/accesspolicy/) carries one runnable
+manifest per capability — v1 shorthand, require/AND, exclude/NOT, ServiceAuth,
+`raw`, application knobs, policy knobs, mTLS/network — all targeting this
+runbook's `demo/echo` HTTPRoute. Apply them one at a time: a second AccessPolicy
+targeting a hostname an older one claims is reported `Conflicted` and leaves that
+hostname to its owner. What the rule model cannot do yet is listed under "Not
+supported (yet)" in [`docs/crds/accesspolicy.md`](../../crds/accesspolicy.md).
 
 ---
 

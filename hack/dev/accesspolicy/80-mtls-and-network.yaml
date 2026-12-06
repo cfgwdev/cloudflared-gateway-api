@@ -1,0 +1,20 @@
+# Network and mTLS selectors. validCertificate needs a root CA uploaded to the
+# account AND associated with this hostname; upload alone matches nobody.
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: mtls-and-network
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  rules:
+    - decision: Allow
+      include:
+        validCertificate: true
+        ipRanges: ["203.0.113.0/24", "2001:db8::/32"]
+      require:
+        countries: ["VN", "SG"]
+        certificateCommonNames: ["svc.acme.internal"]

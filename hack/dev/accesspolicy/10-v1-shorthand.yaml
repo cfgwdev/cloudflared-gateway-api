@@ -1,0 +1,16 @@
+# v1 include shorthand: the four flat fields still merge into the include.
+apiVersion: cfgw.dev/v1alpha1
+kind: AccessPolicy
+metadata:
+  name: v1-shorthand
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: echo
+  sessionDuration: "8h"
+  rules:
+    - decision: Allow
+      emailDomains: ["acme.com"]
+      emails: ["oncall@acme.com"]
